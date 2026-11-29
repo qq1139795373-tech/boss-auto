@@ -2,6 +2,9 @@ const { LOGIN_URL } = require('./game-url.js');
 const { chromium } = require('playwright');
 // 副本内自恢复（先扫荡/领奖再退本）
 const drain = require('./dungeon-recover.js');
+// 只借用它的回城能力（backToCity）：从打怪房间点码头出口走回城内主界面。
+// daily.js 只在 require.main 时自动跑，被 require 无副作用、也不会反向 require farm。
+const daily = require('./daily.js');
 // 被顶号时判断「占用方是另一趟 CI 还是用户手动登录」——见 dispatch-window.js 头注释
 const { isNearDispatch, DISPATCH_WINDOW_MIN } = require('./dispatch-window.js');
 
@@ -240,6 +243,17 @@ let SAIL_FAIL = '';
 
 async function pickConfirm(page, region, dest) {
     SAIL_FAIL = '';
+    // ★ 11-29 修复（当日 00:00 波 6 个号 farm 全失败的直接原因）：
+    //   daily 每日任务最后一步是打怪，结束时人停在怪物房间（如亚特兰蒂斯·火山洞穴），
+    //   页面上没有「出航」叶子。下面原来的兜底是「先点城内地图 → 再点码头」，但点「城内地图」
+    //   只会弹出目的地列表（人不动）并挡住后续点击 → 3 轮都「未看到出航确认框」。
+    //   daily.js 的 backToCity 是正解：直接点带方位的「码头」出口把人走过去。
+    //   11-28 同一场景实证：点码头出口 6 秒后 region-bar=true，随后正常出航。
+    if (!(await getPageText(page)).includes('出航')) {
+        console.log('[出航] 页面没有「出航」入口（多半停在打怪房间），先点码头出口回城...');
+        const back = await daily.backToCity(page);
+        console.log(back ? '[出航] 已回到城内主界面' : '[出航] 回城未成功，继续按原流程尝试');
+    }
     for (let round = 1; round <= 3; round++) {
         // 先关掉可能遮挡点击的弹窗/残留面板（高峰期弹窗会吃掉坐标点击）
         await page.mouse.click(10, 10);
@@ -453,15 +467,19 @@ async function reloadGame(page) {
     return true;
 }
 
-// 打开传送面板（不在码头先走城内地图→码头），返回是否真打开
+// 打开传送面板（先点码头出口把人走到码头，再点传送），返回是否真打开
 async function openTeleportPanel(page) {
     for (let i = 0; i < 3; i++) {
-        const t = await getPageText(page);
+        let t = await getPageText(page);
         if (!t.includes('码头')) {
-            await clickText(page, '城内地图');
-            await sleep(2000);
-            await clickText(page, '码头');
-            await sleep(3000);
+            // ★ 11-29：顺序纠正 —— 先点「码头」叶子（带方位的出口，点了人真的会走）；
+            //   点不到才退回「城内地图」列表。反过来会先弹目的地列表挡住页面（当日 6 号全失败即此因）。
+            if (!(await clickText(page, '码头', 2000))) {
+                await clickText(page, '城内地图');
+                await sleep(1500);
+                await clickText(page, '码头', 2000);
+            }
+            await sleep(2500);
         }
         let ok = await clickText(page, '传送', 2500);
         if (!ok) ok = await jsClick(page, '传送');
