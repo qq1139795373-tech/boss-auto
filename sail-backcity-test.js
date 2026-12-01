@@ -82,6 +82,29 @@ function fakePage(texts, piers) {
         ok(r === false, '假页面：无码头无出航 → 返回 false（farm 会打印「回城未成功，继续按原流程尝试」）');
     }
 
+    // ---------- [5] 沙滩导航失败时「先判登录页、重登再走一次」必须在 exit 之前（12-01 事故） ----------
+    ok(/async function onLoginPage\(page\)/.test(farm),
+        'farm.js：定义了 onLoginPage（两个 input 或含「请输入账号密码」判为登录页）');
+    function loginRetryBeforeFail(src) {
+        const iRetry = src.indexOf('beachOk = (await relogin(page)) && (await gotoBeach(page))');
+        const iFail = src.indexOf('::error::farm 沙滩导航失败');
+        return iRetry > 0 && iFail > 0 && iRetry < iFail;
+    }
+    ok(loginRetryBeforeFail(farm), 'farm.js：沙滩导航失败分支里，重登重试写在 exit/::error:: 之前');
+    // 证伪：把重登重试整段删掉，必须判 false（证明这条守卫真的看代码，不是恒真）
+    {
+        const broken = farm.replace(/beachOk = \(await relogin\(page\)\) && \(await gotoBeach\(page\)\);/, '');
+        ok(!loginRetryBeforeFail(broken), '证伪：删掉重登重试后守卫必须判 false');
+    }
+    // 证伪 2：把重登重试那一行挪到 ::error:: 之后，必须判 false
+    {
+        const line = 'beachOk = (await relogin(page)) && (await gotoBeach(page));';
+        const iRetry = farm.indexOf(line);
+        const moved = (farm.slice(0, iRetry) + farm.slice(iRetry + line.length))
+            .replace('::error::farm 沙滩导航失败', '::error::farm 沙滩导航失败' + line);
+        ok(!loginRetryBeforeFail(moved), '证伪：重登重试挪到 ::error:: 之后必须判 false');
+    }
+
     console.log(`\n结果：通过 ${pass} 项，失败 ${fail} 项`);
     process.exit(fail ? 1 : 0);
 })();

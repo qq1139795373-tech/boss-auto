@@ -676,6 +676,19 @@ async function ensureGuangzhou(page) {
     return false;
 }
 
+// 页面是否停在登录页（掉号/被顶号后前端会退回账号密码框）
+// 判据两条：① 有两个输入框（账号+密码）② 文本含登录页固定文案。
+// 12-01 coldwind8 事故：到达广州后前端被踢回登录页，城内地图/东城门/沙滩三连全 false，
+// 原代码直接 exit 1，整趟 6 小时刷怪只跑了 1.6 分钟。
+async function onLoginPage(page) {
+    try {
+        if ((await page.$$('input')).length >= 2) return true;
+        return (await getPageText(page)).includes('请输入账号密码');
+    } catch (e) {
+        return false;
+    }
+}
+
 // 走到沙滩（广州城内：东城门 -> 沙滩294 -> 沙滩），失败返回 false
 async function gotoBeach(page) {
     // 导航到沙滩：东城门 -> 沙滩294 -> 沙滩（手机手动验证过的路径）
@@ -858,13 +871,25 @@ async function run() {
         }
 
         if (!(await gotoBeach(page))) {
-            // 不在广州时“沙滩导航”会在错误城市空转，直接退出而不是假装到达
-            console.log('不在广州，沙滩导航失败，退出农场');
-            console.log('::error::farm 沙滩导航失败：未到打怪点，刷怪未开始');
-            diag('沙滩导航失败（未到打怪点）', 1);
-            await page.screenshot({ path: 'farm-nav-fail.png' }).catch(() => {});
-            await browser.close();
-            return;
+            // ★ 2026-12-01 coldwind8：到达广州后前端被踢回登录页（见 not-logged-in 截图），
+            //   城内地图/东城门/沙滩三连全 false → 原代码直接 exit 1，6 小时刷怪只跑了 1.6 分钟。
+            //   是登录页就先重登再走一次沙滩（重登后角色仍在广州），仍失败才退。
+            let beachOk = false;
+            if (await onLoginPage(page)) {
+                console.log('[nav] 沙滩导航失败，页面停在登录页 → 重新登录后再走一次');
+                beachOk = (await relogin(page)) && (await gotoBeach(page));
+            }
+            if (!beachOk) {
+                // 不在广州时“沙滩导航”会在错误城市空转，直接退出而不是假装到达
+                console.log('不在广州，沙滩导航失败，退出农场');
+                console.log('::error::farm 沙滩导航失败：未到打怪点，刷怪未开始');
+                diag('沙滩导航失败（未到打怪点）', 1);
+                await page.screenshot({ path: 'farm-nav-fail.png' }).catch(() => {});
+                await browser.close();
+                return;
+            }
+            console.log('[nav] 重新登录后已到达沙滩，继续刷怪');
+            await page.screenshot({ path: 'nav-ok-after-relogin.png' }).catch(() => {});
         }
 
         // 循环打经验妖灵（选怪→50→攻击→50→关闭→50，一刀一个）
