@@ -341,7 +341,11 @@ jobs:
         run: node index.js
 
       - name: Run Farm
-        if: ${{ inputs.gc_mode == '' && !inputs.force && !inputs.couple_now && hashFiles('.skip-run') == '' && env.BOSS_SKIP_RUN != '1' }}
+        # 必须带 !cancelled()：不带状态函数时 GitHub 会隐式追加 success()，
+        # 于是 Run Tasks 只要有一个步骤失败（tasks.js 现在是「有失败步骤就 exit 1」），
+        # 整段 6 小时刷怪直接被 skip。12-01 18:00 就是这样丢掉 5 个小号的整晚刷怪。
+        # master 分支 11-22 已改成 !cancelled()，这里补齐同一口径。
+        if: ${{ inputs.gc_mode == '' && !cancelled() && !inputs.force && !inputs.couple_now && hashFiles('.skip-run') == '' && env.BOSS_SKIP_RUN != '1' }}
         run: node farm.js
 
       - name: Upload Screenshots
