@@ -7,6 +7,8 @@ const drain = require('./dungeon-recover.js');
 const daily = require('./daily.js');
 // 被顶号时判断「占用方是另一趟 CI 还是用户手动登录」——见 dispatch-window.js 头注释
 const { isNearDispatch, DISPATCH_WINDOW_MIN } = require('./dispatch-window.js');
+// 刷怪循环里「页面是否已掉回登录页」——见 farm-login-guard.js 头注释
+const { isOfflineLoginPage } = require('./farm-login-guard.js');
 
 const ACCOUNT = process.env.GAME_ACCOUNT;
 const PASSWORD = process.env.GAME_PASSWORD;
@@ -917,6 +919,9 @@ async function run() {
         }
         let lastLogAt = Date.now();
         let lastCountAt = Date.now();
+        // 上一次掉线重登的时刻：用来判「是掉线还是号被别人持续占着」。
+        // 真掉线（服务端踢人）实测间隔约 20 分钟；被另一端抢号则几秒内就会再掉一次。
+        let lastReloginAt = 0;
         console.log('进入打怪循环（进度每60秒汇报一次）');
         while (true) {
             pageText = await getPageText(page);
@@ -982,6 +987,43 @@ async function run() {
                     ? '等待手动占用期间进入派发窗口，让位退场'
                     : `手动占用超过 ${USER_OCCUPY_TRIES} 轮（约 ${USER_OCCUPY_TRIES * USER_OCCUPY_WAIT_MIN} 分钟），主动退场`, 0);
                 break;
+            }
+
+            // 掉线自愈（2026-12-04 新增）：号被服务端踢回登录页，但页面**不提示输密码**。
+            //   上面「账号被接管」的判据要求文本含「请输入密码」，实测掉线时页面文本是
+            //   「账号 密码 已保存账号（最多5个，点击填入，点×删除」——不含「请输入密码」，
+            //   于是整条判定落空，只能等下面「连续10分钟无击杀」兜底。
+            //   12-04 实测：06:00 波与 11:30 波的所有号在北京 11:31–12:37 每约 20 分钟掉一次，
+            //   单号每天中午白扔 20–30 分钟刷怪时间。
+            //   判据细节与「为什么不能简单放宽上面那条」见 farm-login-guard.js 头注释。
+            if (!pageText.includes('经验妖灵')) {
+                const inputCount = (await page.$$('input')).length;
+                if (isOfflineLoginPage({ text: pageText, inputCount })) {
+                    const mins = Math.round((Date.now() - loopStart) / 60000);
+                    const nowMs = Date.now();
+                    // 3 分钟内第二次掉回登录页 = 有另一端在持续占这个号（互抢）。
+                    // 11-23 定的规则是「派发窗口内让位、不抢号」；这里不靠猜窗口，直接看复发间隔：
+                    // 真掉线实测 20 分钟一次，被抢则重登后几秒～几十秒又被踢回来。
+                    if (nowMs - lastReloginAt < 180000) {
+                        console.log(`3 分钟内第二次掉回登录页(已打 ${count} 次) → 号正被持续占用（互抢），让位退场`);
+                        diag('掉线重登后 3 分钟内再次掉线（号被占用），让位退场', 0);
+                        break;
+                    }
+                    lastReloginAt = nowMs;
+                    console.log(`掉回登录页(已打 ${count} 次、运行 ${mins} 分钟) → 立即重登，不等 10 分钟兜底`);
+                    await page.screenshot({ path: 'farm-relogin.png' }).catch(() => {});
+                    if (!(await relogin(page))) {
+                        console.log('掉线重登失败，60 秒后重试');
+                        await sleep(60000);
+                        continue;
+                    }
+                    pageText = await getPageText(page);
+                    // 重登可能落在别的城市：先回广州再走城内沙滩（同 11-23 coldwind8 那条教训）
+                    if (!pageText.includes('经验妖灵')) await recoverToBeach();
+                    lastCountAt = Date.now();
+                    if (healFails >= 3) break;
+                    continue;
+                }
             }
 
             if (pageText.includes('经验妖灵')) {
