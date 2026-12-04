@@ -78,13 +78,14 @@ t('存在 ensureGuangzhou（跨城：出航 → 传送兜底 → 严格校验）
     assert.ok(/await sailFlow\(page\)/.test(body.slice(0, 2000)), 'ensureGuangzhou 里没有出航');
     assert.ok(/await teleportToDest\(page\)/.test(body.slice(0, 2000)), 'ensureGuangzhou 里没有传送兜底');
 });
-t('★ 两条路径（被顶后接管、10 分钟无击杀）都先过 ensureGuangzhou 再走沙滩', () => {
+t('★ 三条路径（被顶后接管、10 分钟无击杀、12-04 掉回登录页立即重登）都先过 ensureGuangzhou 再走沙滩', () => {
     // 掉线路径 2026-11-23 20:11 起改成「窗口外阶梯重登、重登后同样要回广州」，所以也是调 recoverToBeach
+    // 12-04 新增「掉回登录页但没要求输密码 → 立即重登」，重登同样可能落在别的城市，也要过 recoverToBeach
     assert.ok(/async function recoverToBeach\(\)/.test(FARM), '没有 recoverToBeach');
     assert.ok(!/if \(!pageText\.includes\('经验妖灵'\)\) await gotoBeach\(page\)\.catch\(\(\) => false\);/.test(FARM),
         '还有自愈路径直接调 gotoBeach（外地城市必然失败）');
     const calls = (FARM.match(/await recoverToBeach\(\)/g) || []).length;
-    assert.strictEqual(calls, 2, `recoverToBeach 应被两条路径各调一次，实际 ${calls} 次`);
+    assert.strictEqual(calls, 3, `recoverToBeach 应被三条路径各调一次，实际 ${calls} 次`);
 });
 t('recoverToBeach 内先 ensureGuangzhou 再 gotoBeach', () => {
     const body = FARM.slice(FARM.indexOf('async function recoverToBeach()'));
@@ -95,8 +96,9 @@ t('recoverToBeach 内先 ensureGuangzhou 再 gotoBeach', () => {
 t('连续 3 次自愈失败 → diag 报错并停手（不再空转到 job 被杀）', () => {
     assert.ok(/if \(healFails >= 3\) \{\n\s*console\.log\(`::error::farm 连续 3 次自愈失败/.test(FARM), '没有 3 次停手');
     const breaks = (FARM.match(/if \(healFails >= 3\) break;/g) || []).length;
-    // 被顶接管循环：跳出 for + 跳出 while 各一处；「10 分钟无击杀」自愈一处 → 共 3 处
-    assert.strictEqual(breaks, 3, `自愈停手应有 3 处（接管循环内外 + 10 分钟无击杀），实际 ${breaks} 处`);
+    // 被顶接管循环：跳出 for + 跳出 while 各一处；「10 分钟无击杀」自愈一处；
+    // 12-04 新增的「掉回登录页立即重登」一处 → 共 4 处
+    assert.strictEqual(breaks, 4, `自愈停手应有 4 处（接管循环内外 + 10 分钟无击杀 + 掉线重登），实际 ${breaks} 处`);
 });
 t('击杀成功会清零 healFails（相隔很远的偶发失败不该累加）', () => {
     assert.ok(/count\+\+;\n\s*healFails = 0;/.test(FARM), '击杀后没有清零');
