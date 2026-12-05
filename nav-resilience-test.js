@@ -62,7 +62,13 @@ t('基线读数最多重试 5 次（11-24 用户要求 3→5）', () => {
     assert.ok(/for \(let r = 1; r <= 5; r\+\+\) \{\n\s*st\.boxBefore = await readBymjBox\(page\);/.test(BYMJ), '没有重试循环');
 });
 t('重试之间会等页面就绪（不是死循环）', () => {
-    assert.ok(/背包读取失败（第\$\{r\}\/5次），等页面就绪后重试/.test(BYMJ), '重试没有等待/日志');
+    // 12-05：原断言查的是「，等页面就绪后重试」，而 bymj-batch.js:725 的文案早已改成
+    // `${atMain ? '' : '，页面不在主界面'}，重试...`（11-25 修「选角页 Escape 救不回来」时改的），
+    // 断言一直空转失败。这里改成查「日志 + 真在等」，不依赖具体措辞。
+    assert.ok(/背包读取失败（第\$\{r\}\/5次）/.test(BYMJ), '重试没有日志');
+    assert.ok(/页面不在主界面/.test(BYMJ), '没写清失败时页面在不在主界面');
+    assert.ok(/await sleep\(2500\)/.test(BYMJ), '重试之间没有等待，会变成死循环');
+    assert.ok(/await page\.keyboard\.press\('Escape'\)/.test(BYMJ), '重试之间没有 Escape 复位');
 });
 t('最终仍失败时日志写明「重试 5 次仍失败」', () => {
     assert.ok(/读取失败（重试 5 次仍失败）/.test(BYMJ), '失败日志没写清重试情况');
@@ -78,14 +84,15 @@ t('存在 ensureGuangzhou（跨城：出航 → 传送兜底 → 严格校验）
     assert.ok(/await sailFlow\(page\)/.test(body.slice(0, 2000)), 'ensureGuangzhou 里没有出航');
     assert.ok(/await teleportToDest\(page\)/.test(body.slice(0, 2000)), 'ensureGuangzhou 里没有传送兜底');
 });
-t('★ 三条路径（被顶后接管、10 分钟无击杀、12-04 掉回登录页立即重登）都先过 ensureGuangzhou 再走沙滩', () => {
+t('★ 四条路径（被顶后接管、10 分钟无击杀、12-04 掉回登录页立即重登、12-05 占号等待后重登）都先过 ensureGuangzhou 再走沙滩', () => {
     // 掉线路径 2026-11-23 20:11 起改成「窗口外阶梯重登、重登后同样要回广州」，所以也是调 recoverToBeach
     // 12-04 新增「掉回登录页但没要求输密码 → 立即重登」，重登同样可能落在别的城市，也要过 recoverToBeach
+    // 12-05 新增「重登后 90 秒内又掉 → 占号等待 35 分钟 ×2，每轮重登后同样要回广州」→ 第四条
     assert.ok(/async function recoverToBeach\(\)/.test(FARM), '没有 recoverToBeach');
     assert.ok(!/if \(!pageText\.includes\('经验妖灵'\)\) await gotoBeach\(page\)\.catch\(\(\) => false\);/.test(FARM),
         '还有自愈路径直接调 gotoBeach（外地城市必然失败）');
     const calls = (FARM.match(/await recoverToBeach\(\)/g) || []).length;
-    assert.strictEqual(calls, 3, `recoverToBeach 应被三条路径各调一次，实际 ${calls} 次`);
+    assert.strictEqual(calls, 4, `recoverToBeach 应被四条路径各调一次，实际 ${calls} 次`);
 });
 t('recoverToBeach 内先 ensureGuangzhou 再 gotoBeach', () => {
     const body = FARM.slice(FARM.indexOf('async function recoverToBeach()'));
@@ -97,8 +104,9 @@ t('连续 3 次自愈失败 → diag 报错并停手（不再空转到 job 被�
     assert.ok(/if \(healFails >= 3\) \{\n\s*console\.log\(`::error::farm 连续 3 次自愈失败/.test(FARM), '没有 3 次停手');
     const breaks = (FARM.match(/if \(healFails >= 3\) break;/g) || []).length;
     // 被顶接管循环：跳出 for + 跳出 while 各一处；「10 分钟无击杀」自愈一处；
-    // 12-04 新增的「掉回登录页立即重登」一处 → 共 4 处
-    assert.strictEqual(breaks, 4, `自愈停手应有 4 处（接管循环内外 + 10 分钟无击杀 + 掉线重登），实际 ${breaks} 处`);
+    // 12-04 新增的「掉回登录页立即重登」一处；
+    // 12-05 新增的「占号等待」内部一处 + 等待结束处一处 → 共 6 处
+    assert.strictEqual(breaks, 6, `自愈停手应有 6 处（接管循环内外 + 10 分钟无击杀 + 掉线重登 + 占号等待内外），实际 ${breaks} 处`);
 });
 t('击杀成功会清零 healFails（相隔很远的偶发失败不该累加）', () => {
     assert.ok(/count\+\+;\n\s*healFails = 0;/.test(FARM), '击杀后没有清零');

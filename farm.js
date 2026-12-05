@@ -7,8 +7,10 @@ const drain = require('./dungeon-recover.js');
 const daily = require('./daily.js');
 // 被顶号时判断「占用方是另一趟 CI 还是用户手动登录」——见 dispatch-window.js 头注释
 const { isNearDispatch, DISPATCH_WINDOW_MIN } = require('./dispatch-window.js');
-// 刷怪循环里「页面是否已掉回登录页」——见 farm-login-guard.js 头注释
-const { isOfflineLoginPage } = require('./farm-login-guard.js');
+// 刷怪循环里「页面是否已掉回登录页」+「掉线后怎么处置」——见 farm-login-guard.js 头注释
+//   offlineAction 是纯函数：把「让位 / 等对方下线 / 立即重登」的判定从时序代码里抽出来，
+//   边界能用单测枚举（90 秒、280 分钟这些阈值不再靠读代码猜）。
+const { isOfflineLoginPage, offlineAction } = require('./farm-login-guard.js');
 
 const ACCOUNT = process.env.GAME_ACCOUNT;
 const PASSWORD = process.env.GAME_PASSWORD;
@@ -33,6 +35,20 @@ function envNum(name, def) {
 //   2 轮共 70 分钟，覆盖「玩一小时以内」。两个值都可用环境变量覆盖，想让出更多时间就调大。
 const USER_OCCUPY_WAIT_MIN = envNum('FARM_USER_WAIT_MIN', 35);
 const USER_OCCUPY_TRIES = envNum('FARM_USER_WAIT_TRIES', 2);
+
+// 掉线重登后「多快又掉」算「另一端仍在占号」（12-05 定）。
+//   真掉线（服务端踢人/网络中断）实测间隔约 20 分钟，重登后能稳定刷很久；
+//   用户在玩或另一趟 CI 在跑时，服务端只允许单会话：我一登就把对方顶掉，对方一动又把我顶掉，
+//   于是重登后几十秒内必然再掉一次。90 秒是从 12-04/12-05 实测复发间隔取的：误判方向偏保守，
+//   宁可多判一次「被占」（动作只是等 35 分钟再来，不扔整趟），不要少判（那会反复顶掉用户）。
+const OFFLINE_RESUME_MS = envNum('FARM_OFFLINE_RESUME_SEC', 90) * 1000;
+
+// 已跑满这么多分钟 + 落在派发窗口内 → 下一趟马上要来收号，掉线时就地让位，不抢。
+//   12-05 事故：00:00 波跑到 06:00 被 06:00 波的同号登录顶掉，本趟当场重登又把它顶回去，
+//   结果 master 情侣副本 06:19 读到登录页（跑 300 分钟那趟）→ exit 1；
+//   06:00 波跑到 11:30 又是同样情形，11:30 波 boss job 差 7 秒没登上 → 白丢 10 次挑战。
+//   280 是从「job 6 小时硬上限、下一趟在 6 小时整点附近起跑」倒推的：跑满 280 分即已接近尾声。
+const HANDOVER_MIN = envNum('FARM_HANDOVER_MIN', 280);
 
 // 刷怪时长：不设。一直刷到 GitHub 托管 runner 的 job 6 小时硬上限把进程杀掉为止
 //   （用户 11-23 20:00：「刷野怪不用设定多少分钟，工作流会自动达到上限6小时而停止」）。
@@ -471,14 +487,16 @@ async function reloadGame(page) {
 
 // 打开传送面板（先点码头出口把人走到码头，再点传送），返回是否真打开
 async function openTeleportPanel(page) {
-    for (let i = 0; i < 3; i++) {
+    // ★ 12-05：轮数 3→5、等待 1.5s→2s，对齐 11-25 定的「等渲染类重试一律 2 秒 × 5 次」口径。
+    //   原来 3 轮 × 1.5 秒在半渲染的城市页上经常整体落空（点了码头但列表还没出来就判失败）。
+    for (let i = 0; i < 5; i++) {
         let t = await getPageText(page);
         if (!t.includes('码头')) {
             // ★ 11-29：顺序纠正 —— 先点「码头」叶子（带方位的出口，点了人真的会走）；
             //   点不到才退回「城内地图」列表。反过来会先弹目的地列表挡住页面（当日 6 号全失败即此因）。
             if (!(await clickText(page, '码头', 2000))) {
                 await clickText(page, '城内地图');
-                await sleep(1500);
+                await sleep(2000);
                 await clickText(page, '码头', 2000);
             }
             await sleep(2500);
@@ -489,7 +507,7 @@ async function openTeleportPanel(page) {
         const pt = await getPageText(page);
         // 放宽判定：页面半渲染时只会出现部分洲名
         if (pt.includes('地中海') || pt.includes('印度洋') || pt.includes('大西洋') || pt.includes('太平洋')) return true;
-        console.log(`传送面板未打开(${i + 1}/3)，关闭重试...`);
+        console.log(`传送面板未打开(${i + 1}/5)，关闭重试...`);
         await page.mouse.click(10, 10);
         await sleep(300);
         await page.keyboard.press('Escape');
@@ -1001,14 +1019,78 @@ async function run() {
                 if (isOfflineLoginPage({ text: pageText, inputCount })) {
                     const mins = Math.round((Date.now() - loopStart) / 60000);
                     const nowMs = Date.now();
-                    // 3 分钟内第二次掉回登录页 = 有另一端在持续占这个号（互抢）。
-                    // 11-23 定的规则是「派发窗口内让位、不抢号」；这里不靠猜窗口，直接看复发间隔：
-                    // 真掉线实测 20 分钟一次，被抢则重登后几秒～几十秒又被踢回来。
-                    if (nowMs - lastReloginAt < 180000) {
-                        console.log(`3 分钟内第二次掉回登录页(已打 ${count} 次) → 号正被持续占用（互抢），让位退场`);
-                        diag('掉线重登后 3 分钟内再次掉线（号被占用），让位退场', 0);
+                    const nearDispatch = isNearDispatch(nowMs);
+                    // 处置决策交给纯函数（边界见 farm-login-guard.js：90 秒、280 分钟，均可被 env 覆盖）
+                    const act = offlineAction({
+                        minsSinceStart: mins,
+                        msSinceRelogin: lastReloginAt ? nowMs - lastReloginAt : 0,
+                        nearDispatch,
+                        handoverMin: HANDOVER_MIN,
+                        resumeMs: OFFLINE_RESUME_MS,
+                    });
+                    // 留证据：登录页原貌 + 页面原文。
+                    //   CI 上截图取不出来（workflow 没上传 artifact），只有日志能事后取证：
+                    //   要看的正是「掉线时页面到底有没有『已在其他设备登录』这类提示」——
+                    //   有 = 被另一会话顶掉（用户在玩或另一趟 CI），没有 = 网络/服务端断开。
+                    //   这条直接决定下一条判据能不能做准（12-05 用户问「怎么判断是我自己在操作」）。
+                    await page.screenshot({ path: 'farm-offline-relogin.png' }).catch(() => {});
+                    console.log(`掉线页面原文(距上次击杀 ${Math.round((nowMs - lastCountAt) / 1000)} 秒): ${String(pageText || '').replace(/\s+/g, ' ').slice(0, 300)}`);
+
+                    // ① 派发窗口内 + 已跑满 HANDOVER_MIN 分钟 = 下一趟马上要来收这个号，当场让位。
+                    //    12-05 事故：00:00 波 06:00 掉线后立即重登，把刚起跑的 06:00 波顶回去 →
+                    //    master 情侣副本 06:19 读到登录页 exit 1；06:00 波跑到 11:30 同理 →
+                    //    11:30 波 boss job 差 7 秒没登上，白丢 10 次挑战。
+                    if (act === 'handover') {
+                        console.log(`掉回登录页(已打 ${count} 次、运行 ${mins} 分钟)：距派发点 ≤ ${DISPATCH_WINDOW_MIN} 分钟且已跑满 ${HANDOVER_MIN} 分钟 → 下一趟要收号，本趟让位退场`);
+                        diag('掉线（派发窗口内且已跑满 280 分钟），让位退场', 0);
                         break;
                     }
+
+                    // ② 重登后 OFFLINE_RESUME_MS 内又掉 = 另一端在持续占这个号。
+                    //    这里判不出「是用户手动玩」还是「另一趟 CI」（服务端单会话，机器人只能看到
+                    //    「我被踢了」这个结果，看不到「谁踢的」），但两类动作可以统一：等，不抢。
+                    //    不直接退场：用户 11-23 说过「我玩半小时就下线」，扔整趟 5~6 小时太重。
+                    //    阶梯等待复用 USER_OCCUPY_*：35 分钟试一次，2 轮共 70 分钟覆盖「玩一小时以内」。
+                    if (act === 'wait-owner') {
+                        const sec = Math.round((nowMs - lastReloginAt) / 1000);
+                        console.log(`重登后 ${sec} 秒内又掉回登录页(已打 ${count} 次、运行 ${mins} 分钟) → 另一端在占这个号（手动登录在玩），每 ${USER_OCCUPY_WAIT_MIN} 分钟再试一次，不扔整趟`);
+                        let resumedByWait = false;
+                        let gaveUpByWindow = false;
+                        for (let i = 1; i <= USER_OCCUPY_TRIES; i++) {
+                            await sleep(USER_OCCUPY_WAIT_MIN * 60000);
+                            // 等待期间进入派发窗口：下一趟要来收号，必须让位，不能把它顶掉
+                            if (isNearDispatch(Date.now())) { gaveUpByWindow = true; break; }
+                            console.log(`占号等待第 ${i}/${USER_OCCUPY_TRIES} 轮：尝试重登...`);
+                            if (!(await relogin(page))) {
+                                console.log(`第 ${i} 轮重登失败（页面打不开），继续等`);
+                                continue;
+                            }
+                            pageText = await getPageText(page);
+                            if (isOfflineLoginPage({ text: pageText, inputCount: (await page.$$('input')).length })) {
+                                console.log(`第 ${i} 轮仍停在登录页（对方还在），继续等`);
+                                continue;
+                            }
+                            if (!(await recoverToBeach())) {
+                                console.log(`第 ${i} 轮已登录但回不到打怪点，继续等`);
+                                if (healFails >= 3) break;
+                                continue;
+                            }
+                            resumedByWait = true;
+                            break;
+                        }
+                        if (resumedByWait) {
+                            lastReloginAt = 0;
+                            lastCountAt = Date.now();
+                            console.log(`对方已下线，恢复刷怪（累计已打 ${count} 次）`);
+                            continue;
+                        }
+                        if (healFails >= 3) break;
+                        diag(gaveUpByWindow
+                            ? '等对方下线期间进入派发窗口，让位退场'
+                            : `对方连续占号 ${USER_OCCUPY_TRIES * USER_OCCUPY_WAIT_MIN} 分钟仍在线，主动退场`, 0);
+                        break;
+                    }
+
                     lastReloginAt = nowMs;
                     console.log(`掉回登录页(已打 ${count} 次、运行 ${mins} 分钟) → 立即重登，不等 10 分钟兜底`);
                     await page.screenshot({ path: 'farm-relogin.png' }).catch(() => {});
