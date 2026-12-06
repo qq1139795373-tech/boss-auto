@@ -24,15 +24,14 @@ const KILL_TARGET = Number(process.env.GC_KILL_TARGET) || 5;
 // 而一只怪只算一次击杀 → 每波 4 个号白打，27 次尝试才 5 杀。
 // 选怪槽位：把「最脆一档」的怪按槽位散开，避免多个号从同一位置开始抢同一只。
 // 旧规则是「账号末尾数字 % 5」，跑 6 个号必撞（coldwind1 与 coldwind6 都是 1）。
-// 现在改成显式表 SLOT_MAP，见下方。GC_STAGGER=0 可关掉错开（全部槽 0）；GC_SLOT=0..4 可强制指定。
-const SLOTS = 5;
-// ★ 显式槽位映射（11-14 20:00 六号同场实测后改）。
-// 旧规则「账号末尾数字 % 5」有一个必然撞车：coldwind6(6%5=1) 与 coldwind1(1%5=1) 同槽，
-// 两号会从同一位置开始挑怪、自己人抢同一只。当晚两号最终都打满 5 只，但点空/被抢次数明显高于同场其他号。
-// 现在按「同城必须一槽一号」硬编码：五个小号 0/1/2/6/8 各占 0~4；大号单独在荷姆兹成城，固定 0。
-// 请注意：若将来大号与某个小号落到同一城市，需要重新分配，否则会重新撞槽（日志里 `槽N` 能直接看出来）。
+// 现在改成显式表 SLOT_MAP，见下方。GC_STAGGER=0 可关掉错开（全部槽 0）；GC_SLOT=0..5 可强制指定。
+// ★ 12-06 用户把规则改成「两分支都跑」→ 大号 + 5 小号共 6 个号，且 145 级小号已进荷姆兹档，
+//   6 个号同城，所以槽位 5 → 6、一槽一号（原来 SLOTS=5 时大号与 coldwind0 都落在槽 0）。
+//   实测 topCount（最脆一档可见只数）常在 6~31 只，扩到 6 后起点散得更开；
+//   只有 topCount < 6 时会退化（span=1、按 6 取模可能撞槽），属先到先得，可接受。
+const SLOTS = 6;
 const SLOT_MAP = {
-    coldwind: 0,
+    coldwind: 5,   // 大号占最后一个槽，小号 0~4 的既有行为完全不动
     coldwind0: 0,
     coldwind1: 1,
     coldwind2: 2,
@@ -54,6 +53,15 @@ const ACCT_SLOT = (() => {
     for (const c of name) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
     return h % SLOTS;
 })();
+
+// 选怪起点：槽位 slot 在「最脆一档 topCount 只」里的起挑序号。
+// 抽成纯函数供 gc-slot-test.js 离线验证；clickMonster 的 page.evaluate 里是同一公式的内联副本
+// （浏览器沙箱传不进函数），两处必须同步改。
+function slotStart(slot, slots, topCount) {
+    if (!(topCount > 0)) return 0;
+    const span = topCount >= slots ? Math.floor(topCount / slots) : 1;
+    return (slot * span) % topCount;
+}
 // 攻城怪基础名（5城结构一致，仅城市后缀不同：如「攻城先锋·长安」；截图已证实伦敦/威尼斯/圣乔治/长安/荷姆兹同构）
 const MONSTER_BASE = ['攻城先锋', '攻城重甲', '攻城步兵', '攻城斥候'];
 // 11-07：列表页同名条目没有血量也没有状态，只能按**种类**猜体力排队，优先打脆的。
@@ -435,9 +443,10 @@ async function clickMonster(page, tried) {
         };
         els.sort((a, b) => prio(a.textContent || '') - prio(b.textContent || ''));
         if (tried >= els.length) return { done: true, total: els.length, clicked: '' };
-        // 槽位分散要落在**最高优先级那一档内部**，不然 5 个号又会从列表正中间开始、
+        // 槽位分散要落在**最高优先级那一档内部**，不然 6 个号又会从列表正中间开始、
         // 直接跳过最脆的斥候（原来 base 从 mid 起算，斥候在 0..topCount 区段根本轮不到）。
         // topCount 少于号数时（比如只剩 2 只斥候）必然撞车，那就先到先得。
+        // ★ 下面 span/base 与顶部 slotStart() 是同一公式，改一处必须同步另一处（gc-slot-test.js 锁这个）。
         const topPrio = prio(els[0].textContent || '');
         const topCount = els.filter(e => prio(e.textContent || '') === topPrio).length;
         const span = topCount >= slots ? Math.floor(topCount / slots) : 1;
@@ -524,8 +533,12 @@ async function closePopup(page, t = '') {
 // 11-07 另删：原来刷前要清 DOM 上的「已试过」标记（gcTriedAt），那套标记本身已移除，
 // 清标记这段一并删掉，省一次 page.evaluate。
 async function refreshList(page, wait = 2500) {
-    await clickText(page, '刷新', 3000);
+    // 12-05 复盘：boss(1) 30 分钟零怪，日志里只有「可见 N 只都试过了，刷新列表」，
+    // 分不清是「刷新按钮点不到」还是「列表真的空」。把点击结果打出来，两种情况立刻分家。
+    const hit = await clickText(page, '刷新', 3000);
+    if (!hit) log('⚠ 刷新列表：没点到「刷新」（按钮不可见或不在本页）');
     await sleep(wait);
+    return hit;
 }
 
 async function retreat(page, t = '') {
@@ -1253,4 +1266,4 @@ async function run() {
 // 供本地探针/单测复用（tasks.js 用 spawn 子进程调用，require.main 保护不影响 CI）
 if (require.main === module) run();
 
-module.exports = { LOST_RE, inBattleMenu, bloodGate, closePopup, resolveBattle, countMonsters, clickMonster, refreshList, goToGate, readLevel, pickCity, eventPhase, monsterHp, CITIES };
+module.exports = { LOST_RE, inBattleMenu, bloodGate, closePopup, resolveBattle, countMonsters, clickMonster, refreshList, goToGate, readLevel, pickCity, eventPhase, monsterHp, CITIES, slotStart, ACCT_SLOT, SLOTS, SLOT_MAP };
