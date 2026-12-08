@@ -193,7 +193,45 @@ async function login(page, acc) {
     return false;
 }
 
-async function gotoVenice(page, who) {
+// 出航失败后的兜底：重登 + 传送面板选城市（farm.js 同款思路，账号用自己的）
+// daily.teleportToDest 里重登用的是 daily.js 自己的 ACCOUNT 常量，情侣这对是两个号，
+// 借过来会拿错密码登错号 —— 所以这里用本文件的 login(page, acc)。
+async function teleportVenice(page, who, acc) {
+    if (!acc) return false;
+    if (!(await login(page, acc))) { log(who, '传送兜底: 重登失败'); return false; }
+    await sleep(2500);
+    await page.keyboard.press('Escape').catch(() => { });
+    await sleep(1000);
+    if (daily.atCity(flat(await txt(page)), '威尼斯')) { log(who, '传送兜底: 重登后已在威尼斯'); return true; }
+    let ok = await clickHard(page, '传送', true);
+    if (!ok) {
+        await clickHard(page, '城内地图', false); await sleep(2000);
+        await clickHard(page, '码头', false); await sleep(3000);
+        ok = await clickHard(page, '传送', true);
+    }
+    if (!ok) { log(who, '传送兜底: 找不到传送入口'); return false; }
+    await sleep(2000);
+    await daily.selectRegion(page, '地中海').catch(() => { });
+    await sleep(1200);
+    let picked = false;
+    for (let s = 0; s < 5 && !picked; s++) {
+        picked = await clickHard(page, '威尼斯', true);
+        if (!picked) { await page.mouse.wheel(0, 300); await sleep(1000); }
+    }
+    if (!picked) { log(who, '传送兜底: 城市列表里没找到威尼斯'); return false; }
+    await sleep(3000);
+    let f = flat(await txt(page));
+    if (!daily.atCity(f, '威尼斯')) {
+        await clickHard(page, '确定', true); await sleep(2000);
+        await clickHard(page, '确认', true); await sleep(2500);
+        f = flat(await txt(page));
+    }
+    if (daily.atCity(f, '威尼斯')) { log(who, '传送兜底: 已到威尼斯'); return true; }
+    log(who, '传送兜底: 未见到达威尼斯 | ' + f.slice(0, 120));
+    return false;
+}
+
+async function gotoVenice(page, who, acc) {
     let t = await txt(page);
     if (t.includes('当前城市：威尼斯')) { log(who, '已在威尼斯'); return true; }
     log(who, '出航去威尼斯…');
@@ -203,6 +241,11 @@ async function gotoVenice(page, who) {
     await sleep(1200);
     t = await txt(page);
     if (t.includes('当前城市：威尼斯')) { log(who, '已到威尼斯'); return true; }
+    // ★ 12-08 修复：sailTo 只认「有没有看到出航确认框」，确认框被别的弹窗吃掉时
+    //   人会判定失败但其实已经开船/到岸（当晚 coldwind8 报「到不了威尼斯」，
+    //   同一时刻页面已是城内主界面）。所以失败后先复检城市，再走传送兜底。
+    log(who, '出航未成功，改走传送兜底…');
+    if (await teleportVenice(page, who, acc)) return true;
     log(who, '::error::到不了威尼斯: ' + flat(t).slice(0, 150));
     return false;
 }
@@ -247,7 +290,7 @@ async function openPage(browser, acc, tag) {
     await sleep(1200);
     // 续跑：人已经在副本里（重登会回到起点，但进度保留）→ 直接原地打，别再走组队流程
     if (inDungeon(flat(await txt(page)))) { log(tag, '已在副本内（续跑）'); return page; }
-    if (!(await gotoVenice(page, tag))) throw new Error(`${acc} 到不了威尼斯`);
+    if (!(await gotoVenice(page, tag, acc))) throw new Error(`${acc} 到不了威尼斯`);
     if (!(await gotoEntry(page, tag))) throw new Error(`${acc} 到不了情侣迷宫入口`);
     return page;
 }
@@ -758,7 +801,7 @@ async function main() {
             await sleep(3000);
             await pl.keyboard.press('Escape').catch(() => { });
             await sleep(1200);
-            if (!(await gotoVenice(pl, '队长'))) return 1;
+            if (!(await gotoVenice(pl, '队长', LEADER))) return 1;
             if (!(await gotoEntry(pl, '队长'))) return 1;
             await leaveTeam(pl, '队长', 'leader');
             log('队长', '退出后: ' + flat(await txt(pl)).slice(0, 200));

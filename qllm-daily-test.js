@@ -8,6 +8,8 @@
 //
 // 用法：node qllm-daily-test.js
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 
 // qllm-run.js 顶层会解析密码（缺密码直接 exit 2），require 前先垫两个假的。
 // 两个都是小号（同类），account-pass 的「混类才能同密码」检查不会拦。
@@ -224,6 +226,25 @@ console.log('[qllm-daily-test] ★ 谁清怪（用户 11-23 23:24：大号那一
         assert.strictEqual(daily.mainInMemberSlot(mk('coldwind1', 'coldwind2')), false);
     });
 }
+
+// ---- 出航兜底守卫（12-08 06:00 两对情侣迷宫都栽在「队员到不了威尼斯」） ----
+t('★ 出航失败必须接传送兜底，且兜底要能重登本人账号', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'qllm-run.js'), 'utf8');
+    assert.ok(/if \(await teleportVenice\(page, who, acc\)\) return true;/.test(src),
+        'gotoVenice 失败分支没有调用 teleportVenice');
+    assert.ok(/async function teleportVenice\(page, who, acc\)/.test(src), '缺少 teleportVenice 实现');
+    assert.ok(/login\(page, acc\)/.test(src), '兜底没有用当前账号重登（会登错号）');
+    assert.ok(/selectRegion\(page, '地中海'\)/.test(src), '兜底没有选威尼斯所在海域');
+    assert.ok(/daily\.atCity\(f, '威尼斯'\)/.test(src), '兜底没有验收到达');
+});
+t('★ gotoVenice 每个调用点都必须传账号（否则兜底无从重登）', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'qllm-run.js'), 'utf8');
+    const calls = (src.match(/gotoVenice\([^)]*\)/g) || []).filter((c) => !/^gotoVenice\(page, who, acc\)/.test(c));
+    assert.ok(calls.length >= 2, `调用点只有 ${calls.length} 个`);
+    for (const c of calls) {
+        assert.ok(/,\s*[A-Za-z_$][\w$]*\)$/.test(c), `这个调用点没传账号: ${c}`);
+    }
+});
 
 console.log(`\n[qllm-daily-test] ${n - bad}/${n} 通过${bad ? `，${bad} 项失败` : ''}`);
 process.exit(bad ? 1 : 0);
