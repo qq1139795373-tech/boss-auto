@@ -560,8 +560,15 @@ function monsterHp(t) {
 // openMs：点怪后等战斗面板的最长时间。11-03 实证 456 次尝试里有 228 次是「等满 3 秒
 // 没出面板」，而同一份日志里正常出面板都在 1.5 秒内 —— 3 秒里有一半是纯白等，
 // 一波怪存活只有 10~20 秒，每只多等 1.8 秒就等于每波少试 2 只。压到 1200ms。
-async function resolveBattle(page, openMs = Number(process.env.GC_OPEN_MS) || 1200) {
+async function resolveBattle(page, openMs = Number(process.env.GC_OPEN_MS) || 1200, reclick = null) {
     const t0 = Date.now();
+    // ★ 12-09：点空重试（`reclick` 由主循环传 clickMonster）。
+    //   12-08 周二小号 0/5，日志里点空 28~50 次、每次都在 1215ms 上下判死：
+    //   列表刚刷新完 / 点击落在正在重绘的行上时，第一次点确实不会弹面板，但条目是活的。
+    //   原来一点空就丢掉这只 → 一晚上反复空转。现在同一个坐标**重取一次再点**，
+    //   仍不弹面板才判 dead。真被抢的怪多花约 1.2 秒，换来活条目不被误判。
+    let waitSince = t0;        // 本只「等面板」的起算点（重试后往后推）
+    let reclicked = false;     // 本只已重试过（每只最多一次，不无限循环）
     let lastAttack = 0, clicks = 0, hpChanges = 0;
     let hpPrev = '', hpAtClick = '', panelAt = 0, zeroHpAt = 0, hpMax = '';
     let lastText = '', lastChange = Date.now(), dumped = false;
@@ -666,7 +673,7 @@ async function resolveBattle(page, openMs = Number(process.env.GC_OPEN_MS) || 12
         // 11-07：hp 兜底只管前 2.4 秒（面板已弹出、按钮还没渲染完的那一小段）。
         // 再往后必须是「撤退+攻击」按钮都在才算在战斗里 —— 否则主界面自己状态栏的
         // 「体力：32000/32000」会被当成怪物血量，人还在列表页却被判成已开战。
-        const inBattle = inBattleMenu(t) || (!!hp && Date.now() - t0 < openMs * 2);
+        const inBattle = inBattleMenu(t) || (!!hp && Date.now() - waitSince < openMs * 2);
         // 战斗面板第一帧的文本。用户 11-07 20:27 指出关键事实：
         // **面板显示满血不代表怪还活着**（快照可能已经过时，人刚点开时怪已经被打死了）。
         // 所以「体力 > 0」不能当活着的证据。唯一能区分真假的是：
@@ -682,7 +689,19 @@ async function resolveBattle(page, openMs = Number(process.env.GC_OPEN_MS) || 12
             // 「点空了」，一律归 dead（会累计到 8 次触发刷新，正好把残留清掉）。
             // 真被抢的判据只在面板内用（下面第 4 条）—— 那里提示必然是本只的。
             // 正常点开怪 1.5 秒内就出面板，原来等 8 秒、后来 3 秒纯浪费 → 1.2 秒
-            if (Date.now() - t0 > openMs) {
+            if (Date.now() - waitSince > openMs) {
+                // ★ 12-09：第一次没出面板 → 重新取坐标再点一次（见函数头注释）。
+                //   只在主循环传了 reclick 时生效，单测/探针不传就还是原行为。
+                if (reclick && !reclicked) {
+                    reclicked = true;
+                    const r = await reclick().catch(() => null);
+                    if (r && !r.done) {
+                        waitSince = Date.now();
+                        log(`[重试点怪] ${Date.now() - t0}ms 未出面板，重取坐标再点一次（序号${r.pick}/${r.total}）`);
+                        await sleep(POLL_MS);
+                        continue;
+                    }
+                }
                 if (!dumped) {
                     dumped = true;
                     log(`[没打起来] ${Date.now() - t0}ms 未出战斗面板，文本前200字: ${t.replace(/\s+/g, ' ').substring(0, 200)}`);
@@ -1175,7 +1194,7 @@ async function run() {
             // 11-03 再压：300ms → 100ms，一局 456 次尝试又能省 91 秒。
             await sleep(100);
 
-            const res = await resolveBattle(page);
+            const res = await resolveBattle(page, undefined, () => clickMonster(page, tried));
             stat[res] = (stat[res] || 0) + 1;
             // 血池为 0：补药成功就回到列表重新抢（不算这只失败，不推进 tried）；
             // 补不上药转硬打，也是回到列表重新点这只接着打 —— 不换只、不收工。
