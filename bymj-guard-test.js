@@ -1,0 +1,90 @@
+// 本地单测：奔月秘境的 3 条止损判据（12-10 coldwind8 白跑 51 分钟的复盘修复）。
+// 锁四件事：
+//   1. 剩余时间读数冻结时，按进本读数换算的绝对截止仍然会到点（不能只信页面读数）
+//   2. 「没有领取奖励」要分清 条件未清 / 死亡 / 真异常 —— 条件剩余数没清到 0 时副本不渲染按钮
+//   3. 同一只怪连打页面文本零变化 → 判客户端无响应，连续两只整趟止损
+//   4. bymj-batch.js 真的接上了这三条（含证伪：把旧写法塞回去必须被扫出）
+const fs = require('fs');
+const path = require('path');
+const G = require('./bymj-local/bymj-guard.js');
+
+let pass = 0, fail = 0;
+function ok(name, cond, extra = '') {
+    if (cond) { pass++; console.log(`  ✓ ${name}`); }
+    else { fail++; console.log(`  ✗ ${name}  ${extra}`); }
+}
+
+const CONDS = ['桂木灵卫', '月神侍女', '月龙', '星衍术士', '影月'];
+
+console.log('[1] 绝对截止：进本读数 → 剩 6 分那一刻');
+{
+    const now = 1_000_000;
+    ok('60 分 → +54 分钟', G.deadlineFrom(60, now) === now + 54 * 60000);
+    ok('45 分 → +39 分钟', G.deadlineFrom(45, now) === now + 39 * 60000);
+    ok('剩 6 分（等于阈值）→ 立即截止', G.deadlineFrom(6, now) === now);
+    ok('剩 3 分（已低于阈值）→ 不返回负数，立即截止', G.deadlineFrom(3, now) === now);
+    ok('读不到（null）→ null，交给硬兜底', G.deadlineFrom(null, now) === null);
+    ok('脏字符串 → null', G.deadlineFrom('abc', now) === null);
+    ok('STOP_MIN_LEFT = 6（与页面「剩 6 分钟」判据同一个常量）', G.STOP_MIN_LEFT === 6);
+}
+
+console.log('[2] 没有「领取奖励」到底是哪一条');
+{
+    const zero = Object.fromEntries(CONDS.map((c) => [c, 0]));
+    ok('条件全 0 + 活着 → no-button（真异常）', G.claimBlock(zero, false, CONDS).reason === 'no-button');
+
+    // 12-10 coldwind8 实测：桂木灵卫:1 月神侍女:1 月龙:0 星衍术士:1 影月:1
+    const cw8 = { 桂木灵卫: 1, 月神侍女: 1, 月龙: 0, 星衍术士: 1, 影月: 1 };
+    const b = G.claimBlock(cw8, false, CONDS);
+    ok('cw8 那组 → conds-not-met', b.reason === 'conds-not-met');
+    ok('还差 4 种（月龙已清不算）', b.left.length === 4 && !b.left.includes('月龙'), b.left.join(','));
+
+    ok('死亡优先于条件判定 → dead', G.claimBlock(zero, true, CONDS).reason === 'dead');
+    ok('读不到（null）不冒充达标 → conds-not-met',
+        G.claimBlock({ 桂木灵卫: null, 月神侍女: 0, 月龙: 0, 星衍术士: 0, 影月: 0 }, false, CONDS).reason === 'conds-not-met');
+    ok('少一项（页面没渲染该条件）也按没清完算',
+        G.claimBlock({ 桂木灵卫: 0 }, false, CONDS).left.length === 4);
+}
+
+console.log('[3] 页面文本零变化 = 客户端无响应');
+{
+    const t = '副本条件： 桂木灵卫:1 ... 副本剩余时间：42分钟 攻击';
+    ok('文本相同 → 连击 +1', G.nextStreak(t, t, 5) === 6);
+    ok('文本变了 → 清零', G.nextStreak(t, t + ' 你受到 100 点伤害', 5) === 0);
+    ok('FROZEN_HITS 在 10~40 刀之间（够判死、又不至于白烧）', G.FROZEN_HITS >= 10 && G.FROZEN_HITS <= 40, String(G.FROZEN_HITS));
+    ok('FROZEN_STOP = 2（连续两间清不动就整趟止损）', G.FROZEN_STOP === 2);
+}
+
+console.log('[4] bymj-batch.js 接线检查');
+const SRC = fs.readFileSync(path.join(__dirname, 'bymj-local', 'bymj-batch.js'), 'utf8');
+function audit(src) {
+    const out = [];
+    if (!/require\('\.\/bymj-guard\.js'\)/.test(src)) out.push('没有引入 ./bymj-guard.js');
+    if (!/guard\.deadlineFrom\(tl\)/.test(src)) out.push('dfs 没按进本读数建绝对截止');
+    if (!/Date\.now\(\) >= st\.deadline/.test(src)) out.push('没有绝对截止到点的停手判据');
+    if (!/guard\.nextStreak\(lastT, t, streak\)/.test(src)) out.push('fight 没有页面文本零变化计数');
+    if (!/return 'frozen'/.test(src)) out.push('fight 无响应时不返回 frozen');
+    if (!/guard\.FROZEN_STOP/.test(src)) out.push('clearRoom 没有连续无响应止损');
+    if (!/st\.noResp >= guard\.FROZEN_STOP/.test(src)) out.push('止损阈值没用 guard.FROZEN_STOP');
+    if (!/st\.noResp = 0; return true;/.test(src)) out.push('清干净的房间没把无响应计数清零');
+    if (!/st\.reason = 'no-response'/.test(src)) out.push('无响应止损没记 reason');
+    if (!/guard\.claimBlock\(c, dead, CONDS\)/.test(src)) out.push('claim 没区分条件未清/死亡/真异常');
+    if (!/conds-not-met/.test(src)) out.push('没有 conds-not-met 归类');
+    // 旧写法：没有按钮就直接 no-button（不区分条件）
+    if (/页面上没有「领取奖励」，无法领奖/.test(src)) out.push('还留着「无法领奖」的老写法');
+    return out;
+}
+{
+    const probs = audit(SRC);
+    if (!probs.length) ok('三条判据全部接上', true);
+    else probs.forEach((p) => ok('接线: ' + p, false));
+}
+{
+    // 证伪：把「查条件」那行删掉，必须被扫出
+    const broken = SRC.replace(/\n\s*const blk = guard\.claimBlock\(c, dead, CONDS\);/, '');
+    const p = audit(broken);
+    ok('证伪：删掉 claimBlock 会被查出', p.some((s) => s.includes('没区分条件未清')), p.join(' | '));
+}
+
+console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
+process.exit(fail ? 1 : 0);
