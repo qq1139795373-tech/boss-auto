@@ -1,4 +1,5 @@
 const { LOGIN_URL } = require('./game-url.js');
+const { clickLogin } = require('./login-click.js');
 const { chromium } = require('playwright');
 // 只读可见节点的页面文本（避免 display:none 残留节点造成的幽灵文案）
 const { visibleText } = require('./dungeon-recover.js');// 进游戏的强点击 + 进主界面判定（2026-11-25 统一到 daily.js）
@@ -231,7 +232,7 @@ async function run() {
                 await inputs[0].fill(ACCOUNT);
                 await inputs[1].fill(PASSWORD);
             }
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
             const t = await getPageText(page);
             if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {

@@ -1,4 +1,5 @@
 const { LOGIN_URL } = require('./game-url.js');
+const { clickLogin } = require('./login-click.js');
 const { chromium } = require('playwright');
 // 出航复用 daily.js：它已处理任务页残留/已在目标城/区域横滚/暂无地图/海盗/自动航行，
 // 自带一套出航实现曾在 2026-10-28 大号上卡死 5 分钟且传送兜底也到不了伦敦。
@@ -600,7 +601,7 @@ async function run() {
                 await inputs[0].fill(ACCOUNT);
                 await inputs[1].fill(PASSWORD);
             }
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
             console.log(`登录尝试${attempt + 1}`);
 

@@ -15,6 +15,7 @@
 //   大号可以进 ACCOUNTS：11-22 起 tasks.js 按号逐个 spawn、每 runner 独立会话，
 //   实测大号 277s 跑通 12 只（42 间房）。本地手跑时才需要注意别和在线的大号撞会话。
 const { chromium } = require('playwright');
+const { clickLogin } = require('../login-click.js');
 const daily = require('../daily.js');
 const drain = require('../dungeon-recover.js');
 // 背包读数与账号锁：与 kidd.js / bymj-batch.js 共用同一份实现（11-19 统一，别再各写一套）
@@ -184,7 +185,7 @@ async function login(page) {
             await sleep(3000); continue;
         }
         await ins[0].fill(ACC); await ins[1].fill(PASSWORD);
-        await page.getByText('登录').first().click().catch(() => { });
+        await clickLogin(page);
         await sleep(3500);
         let t = await txt(page);
         if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {

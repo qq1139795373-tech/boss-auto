@@ -1,4 +1,5 @@
 const { LOGIN_URL } = require('./game-url.js');
+const { clickLogin } = require('./login-click.js');
 const { chromium } = require('playwright');
 // 只读可见节点的页面文本（避免 display:none 残留节点造成的幽灵文案）
 const { visibleText } = require('./dungeon-recover.js');
@@ -371,7 +372,7 @@ async function teleportToDest(page) {
         if (inputs.length >= 2) {
             await inputs[0].fill(ACCOUNT);
             await inputs[1].fill(PASSWORD);
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
         } else {
             // 会话仍有效时登录页会自动跳回游戏，无需重新填账号
@@ -499,7 +500,7 @@ async function run() {
             if (inputs.length >= 2) {
                 await inputs[0].fill(ACCOUNT);
                 await inputs[1].fill(PASSWORD);
-                await page.getByText('登录').first().click();
+                await clickLogin(page);
             } else {
                 await clickText(page, '登录');
             }
