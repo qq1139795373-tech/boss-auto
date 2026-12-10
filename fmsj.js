@@ -24,6 +24,7 @@
 //   FMSJ_ALL=1  临时解除默认排除、全刷（调试用，正常不要动）
 //   FMSJ_NO_CLAIM=1  刷完不领奖、留副本内（人工查验用，等同 11-22 那次手动验证）
 const { chromium } = require('playwright');
+const { clickLogin } = require('./login-click.js');
 const daily = require('./daily.js');
 const drain = require('./dungeon-recover.js');
 const { createBagReader, evTo } = require('./bag-read.js');
@@ -193,7 +194,7 @@ async function login(page) {
             await gotoGame(page); await sleep(3000); continue;
         }
         await ins[0].fill(ACC); await ins[1].fill(PASSWORD);
-        await page.getByText('登录').first().click().catch(() => { });
+        await clickLogin(page);
         await sleep(3000);
         let t = await txt(page);
         if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {

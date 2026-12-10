@@ -1,4 +1,5 @@
 const { LOGIN_URL } = require('./game-url.js');
+const { clickLogin } = require('./login-click.js');
 const { chromium } = require('playwright');
 // 扫荡/领奖弹窗处理 + 只读可见节点的页面文本
 const drain = require('./dungeon-recover.js');
@@ -218,7 +219,7 @@ async function teleportToDest(page) {
         if (inputs.length >= 2) {
             await inputs[0].fill(ACCOUNT);
             await inputs[1].fill(PASSWORD);
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
         } else {
             console.log('传送兜底: 会话有效，页面已自动进入游戏');
@@ -836,7 +837,7 @@ async function run() {
                 await inputs[0].fill(ACCOUNT);
                 await inputs[1].fill(PASSWORD);
             }
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
             console.log(`登录尝试${attempt + 1}`);
 

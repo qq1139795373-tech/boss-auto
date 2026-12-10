@@ -76,6 +76,36 @@ function fakePage(texts, clickResult) {
         t('能进 → true；进不去 → false（两种情况结果不同）', () => assert.notStrictEqual(ra, rb));
     }
 
+    console.log('\n[7] ★ 点到过按钮后按钮消失（页面在加载）：不许按「没按钮」3 轮收手');
+    {
+        // 12-12 06:00 大号情侣实证：第 1 轮点到「进入游戏」，之后按钮没了、页面在加载，
+        // 旧逻辑 3 轮（≈11s）就判「页面不在登录/选角流程」→ 登录失败 → 整对情侣跳过。
+        // 读文本序（enterMain 每轮读 2 次）：idx0「进入游戏」→ click 成功 → idx1..idx7 全空
+        // （第 4 轮末 miss 到 3：旧逻辑此刻 false）→ idx8 才「你看到」：新逻辑必须 true。
+        const texts = ['进入游戏', '', '', '', '', '', '', '', '你看到 一片海洋。'];
+        let calls = 0, n = 0;
+        const opts = {
+            rounds: 8, pauseMs: 0, log: () => { },
+            readText: async () => texts[Math.min(calls++, texts.length - 1)],
+            click: async () => (n++ === 0 ? '坐标(1207,172)' : null),   // 只有第 1 次真有按钮
+        };
+        const ok = await daily.enterMain(null, opts);
+        t('加载慢但最终进去了 → true（旧逻辑会 false）', () => assert.strictEqual(ok, true));
+    }
+
+    console.log('\n[8] 证伪对照：同样加载慢、但到最后也没进去 → false（不能写死 true）');
+    {
+        const texts = ['进入游戏', '', ''];
+        let calls = 0, n = 0;
+        const opts = {
+            rounds: 8, pauseMs: 0, log: () => { },
+            readText: async () => texts[Math.min(calls++, texts.length - 1)],
+            click: async () => (n++ === 0 ? '坐标(1207,172)' : null),
+        };
+        const ok = await daily.enterMain(null, opts);
+        t('等满轮数仍未进 → false', () => assert.strictEqual(ok, false));
+    }
+
     console.log(`\n结果：通过 ${pass} 项，失败 ${fail} 项`);
     process.exit(fail ? 1 : 0);
 })();

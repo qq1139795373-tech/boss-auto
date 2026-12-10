@@ -46,6 +46,7 @@ const drain = require('./dungeon-recover.js');   // 只借 readRewardToast：领
 
 const { LOGIN_URL: URL } = require('./game-url.js');
 const pass = require('./account-pass.js');
+const { clickLogin } = require('./login-click.js');
 const LEADER = process.env.LEADER || 'coldwind0';        // 笑嘻L 132 —— 建队 + 进本 + 杀怪
 const MEMBER = process.env.MEMBER || 'coldwind8';        // 笑嘻嘻 132 —— 接受邀请 + 准备 + 领奖
 // ★ 两个号分别解析密码（11-22 用户提醒「大号小号密码不一样的，不要弄错了」）：
@@ -180,13 +181,18 @@ async function login(page, acc) {
             await gotoGame(page); await sleep(2500); continue;
         }
         await ins[0].fill(acc); await ins[1].fill(pw);
-        await page.getByText('登录').first().click().catch(() => { });
+        await clickLogin(page, { log: (m) => log(acc, m) });
         await sleep(3000);
         let t = await txt(page);
         if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {
             // 进游戏统一走 daily.enterMain：原来 8 轮 clickText 后无条件 return true，
             // 没进游戏也算登录成功，情侣副本会拿一个没进游戏的页面去点组队。
-            return await daily.enterMain(page, { rounds: 8, pauseMs: 3800, log: (m) => log(acc, m) });
+            // ★ 12-12 修：这里原来直接 `return await enterMain`，进不去就整趟登录失败（10 轮循环白写）。
+            //   12-12 06:00 大号情侣就是这么死的：点进游戏后按钮消失、旧逻辑 3 轮收手 → 直接失败。
+            //   现在与上面「无表单」分支同款：进不去就重新进站再来一轮。
+            if (await daily.enterMain(page, { rounds: 8, pauseMs: 3800, log: (m) => log(acc, m) })) return true;
+            log(acc, '选角页点不进主界面，重新进站再试');
+            await gotoGame(page); await sleep(2500); continue;
         }
         log(acc, `登录重试 ${a}`);
     }

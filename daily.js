@@ -1,4 +1,5 @@
 const { LOGIN_URL } = require('./game-url.js');
+const { clickLogin } = require('./login-click.js');
 const { chromium } = require('playwright');
 const drain = require('./dungeon-recover.js');
 
@@ -197,11 +198,17 @@ async function enterMain(page, opts = {}) {
     const readText = opts.readText || ((p) => getPageText(p));
     const click = opts.click || ((p) => clickEnterGame(p));
     let miss = 0;   // 连续「找不到按钮」的次数：页面根本没有这个按钮时早点收手，别白等 10 轮
+    // ★ 12-12 修：只要**点到过一次**按钮，就说明确实在选角页、按钮是被点没的（页面进加载了），
+    //   此时后续「没找到按钮」是加载中的正常现象，不能按「页面不在登录/选角流程」收手。
+    //   实证：12-12 06:00 大号情侣，第 1 轮点到「进入游戏」(1207,172)，之后 3 轮找不到 →
+    //   旧逻辑 3 轮(≈11s)就判死 → 登录失败、整对情侣跳过、玫瑰×9 没领。
+    let hit = false;
     for (let i = 1; i <= rounds; i++) {
         let t = await readText(page);
         if (t.includes('你看到') || t.includes('当前城市')) return true;
         const how = await click(page);
         log(`[enterMain] 第 ${i}/${rounds} 轮点「进入游戏」（${how || '没找到按钮'}）`);
+        if (how) hit = true;
         miss = how ? 0 : miss + 1;
         await sleep(pause);
         t = await readText(page);
@@ -213,10 +220,11 @@ async function enterMain(page, opts = {}) {
             t = await readText(page);
         }
         if (t.includes('你看到') || t.includes('当前城市')) return true;
-        if (miss >= 3) {
+        if (miss >= 3 && !hit) {
             log('[enterMain] 连续 3 轮找不到「进入游戏」按钮，页面不在登录/选角流程，收手');
             return false;
         }
+        if (miss >= 3 && hit) log(`[enterMain] 已点到过按钮、现在按钮不在（页面在加载）→ 继续等（${i}/${rounds}）`);
     }
     return false;
 }
@@ -599,7 +607,7 @@ async function teleportToDest(page, dest) {
         if (inputs.length >= 2) {
             await inputs[0].fill(ACCOUNT);
             await inputs[1].fill(PASSWORD);
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
         }
         await closePopup(page);
@@ -1646,7 +1654,7 @@ async function relogin(page) {
         if (inputs.length >= 2) {
             await inputs[0].fill(ACCOUNT).catch(() => {});
             await inputs[1].fill(PASSWORD).catch(() => {});
-            await page.getByText('登录').first().click().catch(() => {});
+            await clickLogin(page);
             await sleep(3000);
         }
         for (let k = 0; k < 6; k++) {
@@ -1858,7 +1866,7 @@ async function run() {
             }
             await inputs[0].fill(ACCOUNT);
             await inputs[1].fill(PASSWORD);
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
             console.log(`登录尝试${attempt + 1}`);
             const pageText = await getPageText(page);

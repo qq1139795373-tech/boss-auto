@@ -20,6 +20,7 @@
 //      · 没有「领取奖励」不是一句 no-button：条件剩余数没清到 0 时副本**根本不渲染**这个按钮，
 //        如实报 conds-not-met 并列出还差哪几种，不再把它当「界面异常」含糊过去。
 const { chromium } = require('playwright');
+const { clickLogin } = require('../login-click.js');
 const daily = require('../daily.js');
 const drain = require('../dungeon-recover.js');
 // 背包读数与账号锁：与 kidd.js / hdwang-batch.js 共用同一份实现（11-19 统一）
@@ -170,7 +171,7 @@ async function login(page, account) {
             await gotoGame(page); await sleep(3000); continue;
         }
         await ins[0].fill(account); await ins[1].fill(PASSWORD);
-        await page.getByText('登录').first().click().catch(() => {});
+        await clickLogin(page);
         await sleep(3000);
         let t = await txt(page);
         if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {

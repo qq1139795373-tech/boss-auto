@@ -24,6 +24,7 @@
 //   DROP_MEMBERS=1 node team5-form.js      组完关掉 4 个队员，复核队伍是否还在（验证离线保留）
 // 退出码：0=5/5 成立（或不在窗口内主动跳过）；2=没组满 / 关键步骤失败
 const { chromium } = require('playwright');
+const { clickLogin } = require('./login-click.js');
 const daily = require('./daily.js');
 const acct = require('./acct-lock.js');
 const pass = require('./account-pass.js');
@@ -201,7 +202,7 @@ async function login(page, acc, pwd) {
             await sleep(3000); continue;
         }
         await ins[0].fill(acc); await ins[1].fill(pwd);
-        await page.getByText('登录').first().click().catch(() => { });
+        await clickLogin(page);
         await sleep(3000);
         const t = await txt(page);
         if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {

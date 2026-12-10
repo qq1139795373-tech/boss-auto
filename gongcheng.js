@@ -1,4 +1,5 @@
 const { LOGIN_URL } = require('./game-url.js');
+const { clickLogin } = require('./login-click.js');
 const { chromium } = require('playwright');
 // 出航/回城直接用 daily.js 里已验证的实现（野区→sailTo 13s PASS），
 // 攻城自己的 sailFlow 是旧版「城内地图→码头」半截回城，10-27 20:00 全部卡死。
@@ -346,7 +347,7 @@ async function teleportToDest(page) {
         if (inputs.length >= 2) {
             await inputs[0].fill(ACCOUNT);
             await inputs[1].fill(PASSWORD);
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
         } else {
             log('传送兜底: 会话有效，页面已自动进入游戏');
@@ -938,7 +939,7 @@ async function run() {
                 await inputs[0].fill(ACCOUNT);
                 await inputs[1].fill(PASSWORD);
             }
-            await page.getByText('登录').first().click();
+            await clickLogin(page);
             await sleep(3000);
             log(`登录尝试${attempt + 1}`);
 
