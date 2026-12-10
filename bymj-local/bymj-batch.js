@@ -14,12 +14,19 @@
 //   2) 领奖优先：时间不够、补药失败、回退失败，都停止走图并立刻领奖，
 //      绝不因为「没清干净」而放弃奖励（用户 11-15 明确：领奖是大头）。
 //   3) 不点「退出副本」，不点「重置副本」「奖励兑换」。
+//   4) ★ 3 条止损判据（2026-12-10 coldwind8 白跑 51 分钟的教训，实现在 ./bymj-guard.js）：
+//      · 剩余时间按**进本读数建的绝对截止**计时（页面读数会冻结在同一个数，不能只信它）；
+//      · 同一只怪连打 20 刀页面文本零变化 = 客户端无响应 → 停手换怪，连续 2 间都清不动 → 整趟止损；
+//      · 没有「领取奖励」不是一句 no-button：条件剩余数没清到 0 时副本**根本不渲染**这个按钮，
+//        如实报 conds-not-met 并列出还差哪几种，不再把它当「界面异常」含糊过去。
 const { chromium } = require('playwright');
 const daily = require('../daily.js');
 const drain = require('../dungeon-recover.js');
 // 背包读数与账号锁：与 kidd.js / hdwang-batch.js 共用同一份实现（11-19 统一）
 const { createBagReader, evTo } = require('../bag-read.js');
 const acct = require('../acct-lock.js');
+// 止损判据（剩余时间冻结 / 怪打不结算 / 条件未清）都在这个小模块里，纯函数可单测
+const guard = require('./bymj-guard.js');
 
 const { LOGIN_URL: URL } = require('../game-url.js');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -196,10 +203,22 @@ async function fight(page, name) {
     }
     let hits = 0;
     let heals = 0;
+    // ★ 2026-12-10 coldwind8 实证：客户端失联时战斗面板一直挂着「攻击」，点 90 刀页面纹丝不动，
+    //   每只白烧 27 秒 ×3 次 ×20 多间。所以按「页面文本零变化」判无响应，20 刀就停手（~6 秒）。
+    let lastT = '';
+    let streak = 0;
     for (let a = 0; a < 90; a++) {
         const t = await txt(page);
         if (t.includes('关闭')) { await clickLeaf(page, '关闭', true); await sleep(350); return true; }
         if (t.includes('攻击')) {
+            streak = guard.nextStreak(lastT, t, streak);
+            lastT = t;
+            if (streak >= guard.FROZEN_HITS) {
+                log(`  ⚠ ${name} 连打 ${streak + 1} 刀页面文本零变化（客户端无响应）→ 停手，换下一只`);
+                await clickLeaf(page, '关闭', true).catch(() => {});
+                await sleep(600);
+                return 'frozen';
+            }
             // ★ 血池 0 必须立刻补药，不许「先试几刀」（用户 2026-11-15 纠正）：
             //   有的怪攻击力很高，等打几刀人就被砍死 —— 2026-11-16 coldwind0 就是血池 0 还硬打，
             //   人物死亡后页面只渲染「复活」，副本条件 5/5 全 0 却**没有「领取奖励」**，
@@ -248,6 +267,7 @@ async function fight(page, name) {
 
 async function clearRoom(page, tag) {
     let failSame = 0, lastName = '';
+    const skip = new Set();   // 本间已判「打不出结算」的怪：换上另一只试，不再跟同一只死磕
     for (let k = 0; k < 20; k++) {
         const ls = await leaves(page);
         // ★ 死亡即处理（用户 2026-11-17：副本内只有 1 次复活机会，复活后再死 = 副本失败只剩「退出」）。
@@ -271,6 +291,7 @@ async function clearRoom(page, tag) {
         //   注意 月神侍女 必须先于 boss 命中 CONDS，否则会被误判成 boss（isBossMon 用整名锚定，不会串）。
         const pri = (t) => (CONDS.some((c) => t.startsWith(c)) ? 0 : (isBossMon(t) ? 2 : 1));
         let mons = ls.filter((l) => isMon(l.t)).sort((a, b) => (pri(a.t) - pri(b.t)) || (a.a - b.a));
+        if (skip.size) mons = mons.filter((m) => !skip.has(m.t));
         if (skipBoss()) {
             const bosses = mons.filter((m) => isBossMon(m.t));
             if (bosses.length) {
@@ -278,14 +299,34 @@ async function clearRoom(page, tag) {
                 mons = mons.filter((m) => !isBossMon(m.t));
             }
         }
-        if (!mons.length) return true;
+        if (!mons.length) {
+            if (!skip.size) { st.noResp = 0; return true; }
+            // 本间所有怪都打不出结算 = 这一间没能清干净。连续两间这样 → 判客户端失联，止损
+            st.noResp = (st.noResp || 0) + 1;
+            log(`  ⚠ 本间 ${skip.size} 种怪全打不出结算（连续第 ${st.noResp} 间）`);
+            if (st.noResp >= guard.FROZEN_STOP) {
+                log(`::warn::连续 ${st.noResp} 间怪都打不出结算（客户端无响应）→ 停止走图，不在空页面上逐间空转`);
+                st.reason = 'no-response';
+                stopAll = true;
+                return false;
+            }
+            return false;
+        }
         log(`  [${tag}] 剩 ${mons.length}: ${mons.map((m) => m.t).join(',')}`);
         const target = mons[0].t;
-        const ok = await fight(page, target);
+        const r = await fight(page, target);
+        if (r === 'frozen') {
+            // 无响应时不重试同一只（重试只是再烧 6 秒），换另一只
+            skip.add(target);
+            log(`  ⚠ ${target} 无响应 → 换这只之外的怪试`);
+            await sleep(400);
+            continue;
+        }
+        const ok = r === true;
         // ★ 击杀只认「真清掉这只」：旧写法失败也 st.kills++，于是「90 刀未出结算 → 重打一次成功」
         //   被算成 2 只（11-22 cw1 的 [1,13] 玉鳞兽、cw6 的 [4,10] 各多计 1），
         //   汇总里才出现 119/120 交替的假差异 —— 120 不是多杀一只，是同一只被数了两遍。
-        if (ok) { st.kills++; failSame = 0; }
+        if (ok) { st.kills++; st.noResp = 0; failSame = 0; }
         else {
             failSame = lastName === target ? failSame + 1 : 1;
             lastName = target;
@@ -310,7 +351,7 @@ async function move(page, dir) {
 
 // 硬打模式：体力宝真的用光时不再逐只开背包，继续出刀（战死由复活逻辑处理后去领奖）
 let HARD_FIGHT = false;
-let st = { rooms: 0, kills: 0, healFail: 0, reason: '' };
+let st = { rooms: 0, kills: 0, healFail: 0, reason: '', noResp: 0, deadline: null, tlLast: null, tlSince: 0, tlWarned: false };
 let stopAll = false;
 
 async function dfs(page, x, y, depth) {
@@ -321,8 +362,23 @@ async function dfs(page, x, y, depth) {
     let t = await txt(page);
     const tl = timeLeft(t);
     log(`(${x},${y}) ${nm} | 深${depth} | ${condStr(conds(t))} | 剩${tl}分`);
+    // ★ 2026-12-10 coldwind8：剩余时间读数会**冻结**（同一趟里 42 分卡了 38 分钟真时间）。
+    //   所以进本第一次读到就在那一刻把「剩 6 分」换算成绝对时刻，之后按它计时；
+    //   显示长期不降只告警一次，别每间刷屏。
+    if (tl !== null && st.deadline === null) {
+        st.deadline = guard.deadlineFrom(tl);
+        log(`[计时] 进本剩 ${tl} 分 → 剩 ${guard.STOP_MIN_LEFT} 分停手（按绝对时刻计，显示冻结也不影响）`);
+    }
+    if (tl !== null) {
+        if (tl !== st.tlLast) { st.tlLast = tl; st.tlSince = Date.now(); }
+        else if (!st.tlWarned && Date.now() - st.tlSince > 180000) {
+            st.tlWarned = true;
+            log(`::warning::剩余时间读数停在 ${tl} 分已超 3 分钟（显示疑似冻结）→ 改按进本时建立的绝对截止计时`);
+        }
+    }
     if ((Date.now() - T0) / 1000 > MAX_SEC) { log('::warn::硬兜底到点（正常应先由副本剩 6 分钟触发），停止走图'); st.reason = 'timeout'; stopAll = true; return; }
-    if (tl !== null && tl <= 6) { log(`::warn::副本剩 ${tl} 分钟，停止走图`); st.reason = 'dungeon-time'; stopAll = true; return; }
+    if (st.deadline !== null && Date.now() >= st.deadline) { log(`::warn::到绝对截止时刻（进本 ${st.tlLast} 分 − ${guard.STOP_MIN_LEFT} 分 = 该领奖了），停止走图`); st.reason = 'dungeon-deadline'; stopAll = true; return; }
+    if (tl !== null && tl <= guard.STOP_MIN_LEFT) { log(`::warn::副本剩 ${tl} 分钟，停止走图`); st.reason = 'dungeon-time'; stopAll = true; return; }
     if (st.healFail >= 3) { log('::warn::连续补药失败 3 次，停止走图'); st.reason = 'no-blood'; stopAll = true; return; }
     // 死亡处理（用户 2026-11-16 明确）：页面有「复活」= 已经死了。
     //   ★ 副本里只能复活一次，再次死亡就复活不了（会提示「道具不足」）。
@@ -593,12 +649,21 @@ async function claim(page) {
         // 2026-11-16 实证：人物死亡时页面只有「复活/回到起点/退出副本」，**绝不渲染「领取奖励」**。
         // 这是「条件全 0 却领不到奖」的唯一原因，必须写进日志，别再当成「页面没入口」糊过去。
         const dead = ls.some((l) => l.t === '复活');
-        if (dead) {
+        const c = conds(t);
+        // ★ 2026-12-10 分清两种「没按钮」：条件没清完时副本根本不渲染这个按钮（cw8 1/1/0/1/1 → 无按钮；
+        //   cw1、11-17 cw6 条件全 0 → 有按钮），这才是「白跑」的真实原因，不是界面异常。
+        const blk = guard.claimBlock(c, dead, CONDS);
+        if (blk.reason === 'dead') {
             log('::error::人物处于死亡状态（页面有「复活」）→ 副本不渲染「领取奖励」，奖励领不到；' +
                 '根因是血池 0 时没有立刻补药、被怪打死');
             return { ok: false, reason: 'dead' };
         }
-        log('⚠ 页面上没有「领取奖励」，无法领奖');
+        if (blk.reason === 'conds-not-met') {
+            log(`⚠ 页面上没有「领取奖励」：5 项条件还差 ${blk.left.map((k) => `${k}×${c[k] === null ? '?' : c[k]}`).join('、')}` +
+                '（条件剩余数没清到 0 时副本不渲染该按钮，本趟拿不到条件奖）');
+            return { ok: false, reason: 'conds-not-met', left: blk.left };
+        }
+        log('⚠ 页面上没有「领取奖励」，但条件已清完、人也活着 → 真·界面异常（客户端可能失联）');
         return { ok: false, reason: 'no-button' };
     }
     log(`点「领取奖励」（当前条件 ${condStr(conds(t))}）`);
@@ -692,7 +757,10 @@ async function claim(page) {
 async function runAccount(account) {
     ACC = account;
     T0 = Date.now();
-    st = { rooms: 0, kills: 0, healFail: 0, reason: '', visited: new Set(), claimed: null, boxBefore: null, boxAfter: null };
+    st = {
+        rooms: 0, kills: 0, healFail: 0, reason: '', visited: new Set(), claimed: null, boxBefore: null, boxAfter: null,
+        noResp: 0, deadline: null, tlLast: null, tlSince: 0, tlWarned: false,
+    };
     stopAll = false;
     // 同账号互斥：这个号正被别的脚本跑着（任务流程 / 基德 / 海盗王 / 探针）就不登，
     // 两个会话同时在线会互相顶号，两边都白跑（11-19 两个批量脚本抢号也是这么互相拖死的）。
@@ -753,7 +821,8 @@ async function runAccount(account) {
 
         let t = await txt(page);
         log(`==== 走图结束：房间 ${st.rooms} 间 / 击杀 ${st.kills} 只 / 用时 ${el()}s / 剩 ${timeLeft(t)} 分 ====`);
-        log(`条件 ${condStr(conds(t))}`);
+        st.condsEnd = condStr(conds(t));
+        log(`条件 ${st.condsEnd}`);
         await page.screenshot({ path: `bymj-batch-${account}.png`, fullPage: true }).catch(() => {});
 
         if (CLAIM) st.claimed = await claim(page);
@@ -774,10 +843,10 @@ async function main() {
     const out = [];
     for (const a of ACCOUNTS) {
         const r = await runAccount(a);
-        out.push({ acc: a, rooms: r.rooms, kills: r.kills, reason: r.reason || '-', claim: r.claimed ? (r.claimed.ok ? 'ok' : r.claimed.reason) : 'no', box: `${r.boxBefore === null ? '?' : r.boxBefore}->${r.boxAfter === null || r.boxAfter === undefined ? '?' : r.boxAfter}` });
+        out.push({ acc: a, rooms: r.rooms, kills: r.kills, reason: r.reason || '-', claim: r.claimed ? (r.claimed.ok ? 'ok' : r.claimed.reason) : 'no', box: `${r.boxBefore === null ? '?' : r.boxBefore}->${r.boxAfter === null || r.boxAfter === undefined ? '?' : r.boxAfter}`, conds: r.condsEnd || '-' });
         await sleep(3000);
     }
     console.log('\n===== 汇总 =====');
-    for (const o of out) console.log(`${o.acc}\t房间${o.rooms}\t击杀${o.kills}\t流程:${o.reason}\t领奖:${o.claim}\t奔月箱:${o.box}`);
+    for (const o of out) console.log(`${o.acc}\t房间${o.rooms}\t击杀${o.kills}\t流程:${o.reason}\t条件:${o.conds}\t领奖:${o.claim}\t奔月箱:${o.box}`);
 }
 main();
