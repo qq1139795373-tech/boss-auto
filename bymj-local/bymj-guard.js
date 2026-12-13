@@ -12,6 +12,15 @@ const STOP_MIN_LEFT = 6;   // 副本剩余 ≤6 分钟停手领奖（用户 11-2
 const FROZEN_HITS = 20;    // 同一只怪连打多少刀页面文本零变化 → 判「客户端无响应」
 const FROZEN_STOP = 2;     // 连续多少间「怪全打不出结算」→ 整趟止损（两间 ≈ 两组怪）
 
+// ★ 2026-12-13 coldwind1 实证：移动层也会失联——(1,5) 房里「点不动 东/西」+「回不去 西（位置漂移）」，
+//   连续 15 次失败后 DFS 判无路可走，剩 53 分钟就收工，条件还差 2 项 → 领奖按钮不渲染 → 条件奖全丢。
+//   同一波 coldwind2 也有 6 次连续漂移，但它之后走通了（说明单次/少量漂移可自愈，连续到「无路」才是死局）。
+//   → 连续失败到 8 次 = 页面位置已不可信 → 回起点重扫一次（副本状态服务端持久，重扫不消耗次数）。
+const MOVE_FAIL_RESTART = 8;
+// 可以「回起点重扫」的收尾原因：正常走完 / 分支全漂移 / 深度超限 / 客户端无响应。
+// 死亡、到点、复活这些不重扫（人死了或时间不够，重扫只会更亏）。
+const RESCAN_REASONS = ['', 'stuck', 'depth', 'no-response', 'move-stuck'];
+
 // 进本读数 → 绝对截止时刻（剩 6 分钟那一刻）。
 // 显示冻结时后续读数全部失真，但「60 分 → 剩 6 分」这段物理时间是恒定的，按它计时最稳。
 function deadlineFrom(tl, now = Date.now()) {
@@ -35,4 +44,25 @@ function nextStreak(prevText, text, streak) {
     return prevText === text ? streak + 1 : 0;
 }
 
-module.exports = { STOP_MIN_LEFT, FROZEN_HITS, FROZEN_STOP, deadlineFrom, claimBlock, nextStreak };
+// 移动层连续失败计数（点不动 + 回不去都算）：任何一次成功移动清零
+function moveFailStep(prev, ok) {
+    return ok ? 0 : (prev || 0) + 1;
+}
+
+// 走图/失联之后要不要「回起点重扫一次」。
+//   why='restart' = DFS 内部已判移动层失联（此时不看收尾原因，直接重扫）；
+//   why='finish'  = 走图自然收尾，只有「条件没清完 + 收尾原因允许」才重扫。
+// 三条硬约束：只重扫一次（rescanned）；条件已全清不重扫（直接领奖更划算）；
+// 剩余时间不够不重扫（留余量，重扫本身要走几十间）。
+function needRescan({ why, reason, allCondZero, rescanned, minutesLeft }) {
+    if (rescanned) return false;
+    if (allCondZero) return false;
+    if (why !== 'restart' && !RESCAN_REASONS.includes(reason || '')) return false;
+    if (minutesLeft !== null && minutesLeft !== undefined && minutesLeft <= STOP_MIN_LEFT + 3) return false;
+    return true;
+}
+
+module.exports = {
+    STOP_MIN_LEFT, FROZEN_HITS, FROZEN_STOP, MOVE_FAIL_RESTART, RESCAN_REASONS,
+    deadlineFrom, claimBlock, nextStreak, moveFailStep, needRescan,
+};

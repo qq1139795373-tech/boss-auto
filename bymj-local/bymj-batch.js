@@ -356,7 +356,7 @@ let st = { rooms: 0, kills: 0, healFail: 0, reason: '', noResp: 0, deadline: nul
 let stopAll = false;
 
 async function dfs(page, x, y, depth) {
-    if (stopAll) return;
+    if (stopAll || st.needRestart) return;
     st.visited.add(`${x},${y}`);
     const ls = await leaves(page);
     const nm = roomName(ls);
@@ -407,25 +407,47 @@ async function dfs(page, x, y, depth) {
     log(`  出口: ${ex.join(' / ') || '(无)'}`);
 
     for (const e of ex) {
-        if (stopAll) return;
+        if (stopAll || st.needRestart) return;
         const dir = e[0];
         const [dx, dy] = DXY[dir];
         const nx = x + dx, ny = y + dy;
         if (st.visited.has(`${nx},${ny}`)) continue;
-        if (!(await move(page, dir))) { log(`  ⚠ 点不动 ${dir}`); continue; }
+        if (!(await move(page, dir))) {
+            log(`  ⚠ 点不动 ${dir}`);
+            st.moveFail = guard.moveFailStep(st.moveFail, false);
+            // ★ 2026-12-13 cw1：只剩「点不动 + 回不去」两种失败、连到无路时，DFS 会安静收工，
+            //   剩余 53 分钟也直接放弃。连续 8 次说明页面位置已不可信 → 回起点重扫（不在此处继续递归）。
+            if (st.moveFail >= guard.MOVE_FAIL_RESTART) {
+                log(`::warning::移动层连续失败 ${st.moveFail} 次（点不动/回不去）→ 判页面位置失效，回起点重扫`);
+                st.reason = 'move-stuck';
+                st.needRestart = true;
+                return;
+            }
+            continue;
+        }
+        st.moveFail = guard.moveFailStep(st.moveFail, true);
         st.backFail = 0;
         await dfs(page, nx, ny, depth + 1);
-        if (stopAll) return;
+        if (stopAll || st.needRestart) return;
         let back = await move(page, OPP[dir]);
         if (!back) { await sleep(1200); back = await move(page, OPP[dir]); }
         if (!back) {
             // 回退失败不终止整趟：继续从这个房间探索，宁可坐标偏移也要把新房间走一遍
             log(`  ⚠ 回不去 ${OPP[dir]}（位置漂移），继续探索`);
             st.backFail = (st.backFail || 0) + 1;
+            st.moveFail = guard.moveFailStep(st.moveFail, false);
             // ★ 2026-11-23 冷0 实证：这个计数原来只加不清、阈值只有 4，一次连续漂移就让整趟收工
             //   （44 间 / 94 杀 vs 其它号 57 间 / 119 杀，而且当时还剩 51 分钟）。
             //   现在是「连续」语义：① 任何一次成功移动（进入或回退）都清零；
             //   ② 阈值 4 → 8；③ 触发时只放弃**当前这条分支**，累计 3 条分支漂移才整趟收工。
+            //   ★ 12-13 起 moveFail（点不动 + 回不去）先到 8 就回起点重扫，这条分支收工只剩
+            //     「重扫额度已用完 / 重扫失败」时才会真正成为终点。
+            if (st.moveFail >= guard.MOVE_FAIL_RESTART) {
+                log(`::warning::移动层连续失败 ${st.moveFail} 次（点不动/回不去）→ 判页面位置失效，回起点重扫`);
+                st.reason = 'move-stuck';
+                st.needRestart = true;
+                return;
+            }
             if (st.backFail >= 8) {
                 st.drift = (st.drift || 0) + 1;
                 log(`  ⚠ 连续回退失败 ${st.backFail} 次（漂移分支 ${st.drift}/3）→ 放弃这条分支，保留其它出口`);
@@ -435,13 +457,74 @@ async function dfs(page, x, y, depth) {
             }
         } else {
             st.backFail = 0;
+            st.moveFail = guard.moveFailStep(st.moveFail, true);
         }
     }
 }
 
+// 让页面重新回到「副本内」视图：
+//   reload（uni-app 会话在 localStorage，通常直接回到副本内）→ 不在就按页面状态重登 → 再不在就重新进本。
+// 副本进本状态是服务端持久的（memory 铁律：不能乱退本），所以这条路不消耗每日次数。
+async function backToDungeonView(page) {
+    const inDungeon = (t) => !!(t && t.includes('副本条件') && t.includes('回到起点'));
+    let t = await txt(page).catch(() => '');
+    if (inDungeon(t)) return true;
+    log('[重扫] 页面不在副本视图 → reload 重载');
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await sleep(6000);
+    t = await txt(page).catch(() => '');
+    if (inDungeon(t)) return true;
+    if (t.includes('进入游戏')) {
+        await daily.enterMain(page, { rounds: 6, pauseMs: 3500, log: (m) => log('[重扫] ' + m) }).catch(() => false);
+        await sleep(2500);
+    } else if (!t.includes('当前城市')) {
+        if (!(await login(page, ACC))) { log('::warning::[重扫] reload 后登录失败'); return false; }
+        await sleep(2500);
+    }
+    t = await txt(page).catch(() => '');
+    if (inDungeon(t)) return true;
+    if (!(await enterDungeon(page))) { log('::warning::[重扫] 重新进本失败'); return false; }
+    return inDungeon(await txt(page).catch(() => ''));
+}
+
+// 走图没走完（移动层连续失败 / 走完但条件没清）→ 回起点重扫一次。
+// 这两类失败几乎都在**位置感知**（坐标漂移、页面冻结），回到起点把位置重建，累积的 visited 清空重来。
+async function maybeRescan(page) {
+    const t0 = await txt(page).catch(() => '');
+    const why = st.needRestart ? 'restart' : 'finish';
+    if (!guard.needRescan({
+        why, reason: st.reason, allCondZero: allZero(conds(t0)),
+        rescanned: st.rescanned, minutesLeft: timeLeft(t0),
+    })) return false;
+    st.rescanned = true;
+    log(`[重扫] 触发（${why === 'restart' ? '移动层连续失败' : `走图收尾 reason=${st.reason || '正常走完'}`}，` +
+        `条件 ${condStr(conds(t0))}）→ 回起点重新走图`);
+    if (!(await backToDungeonView(page))) { log('::warning::[重扫] 恢复不到副本视图，按当前状态收工'); return false; }
+    if (!(await clickLeaf(page, '回到起点', true)) && !(await jsClick(page, '回到起点', true))) {
+        log('::warning::[重扫] 找不到「回到起点」');
+        return false;
+    }
+    await sleep(3000);
+    // 「回到起点」可能带确认框：这时页面上「回到起点」没了、只剩「确定」
+    const tp = await txt(page).catch(() => '');
+    if (!tp.includes('回到起点') && tp.includes('确定')) {
+        await clickLeaf(page, '确定', true).catch(() => {});
+        await sleep(2500);
+    }
+    await page.keyboard.press('Escape').catch(() => {});
+    await sleep(1200);
+    const t = await txt(page).catch(() => '');
+    if (!t.includes('副本条件')) { log('::warning::[重扫] 回起点后不在副本视图'); return false; }
+    log(`[重扫] 已回到起点 | ${condStr(conds(t))} | 剩${timeLeft(t)}分`);
+    st.visited.clear();
+    st.firstRooms = st.rooms;
+    st.rooms = 0; st.moveFail = 0; st.backFail = 0; st.drift = 0; st.needRestart = false;
+    await dfs(page, 0, 0, 0);
+    return true;
+}
+
 // 进本：长安 → 广场 → 嫦娥仙子 → 奔月秘境 → 建队（如需）→ 进入副本
-async function enterDungeon(page) {
-    let t = await txt(page);
+async function enterDungeon(page) {    let t = await txt(page);
     if (t.includes('副本条件') && t.includes('回到起点')) {
         log('已在副本内（续跑）；本趟没有进本前背包基线，领奖只认「领奖明细」/「今日已完成」');
         return true;
@@ -761,6 +844,7 @@ async function runAccount(account) {
     st = {
         rooms: 0, kills: 0, healFail: 0, reason: '', visited: new Set(), claimed: null, boxBefore: null, boxAfter: null,
         noResp: 0, deadline: null, tlLast: null, tlSince: 0, tlWarned: false,
+        moveFail: 0, needRestart: false, rescanned: false,
     };
     stopAll = false;
     // 同账号互斥：这个号正被别的脚本跑着（任务流程 / 基德 / 海盗王 / 探针）就不登，
@@ -819,9 +903,12 @@ async function runAccount(account) {
         await sleep(1200);
 
         await dfs(page, 0, 0, 0);
+        // ★ 2026-12-13 cw1：走图收尾不等于该领奖——移动层失联或条件没清完时先回起点重扫一次
+        //   （只重扫一次；死亡/到点/时间不够不重扫，见 guard.needRescan）
+        await maybeRescan(page);
 
         let t = await txt(page);
-        log(`==== 走图结束：房间 ${st.rooms} 间 / 击杀 ${st.kills} 只 / 用时 ${el()}s / 剩 ${timeLeft(t)} 分 ====`);
+        log(`==== 走图结束：房间 ${st.rooms} 间${st.firstRooms ? `（重扫前 ${st.firstRooms} 间）` : ''} / 击杀 ${st.kills} 只 / 用时 ${el()}s / 剩 ${timeLeft(t)} 分 ====`);
         st.condsEnd = condStr(conds(t));
         log(`条件 ${st.condsEnd}`);
         await page.screenshot({ path: `bymj-batch-${account}.png`, fullPage: true }).catch(() => {});
