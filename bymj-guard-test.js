@@ -55,7 +55,36 @@ console.log('[3] 页面文本零变化 = 客户端无响应');
     ok('FROZEN_STOP = 2（连续两间清不动就整趟止损）', G.FROZEN_STOP === 2);
 }
 
-console.log('[4] bymj-batch.js 接线检查');
+console.log('[5] 移动层连续失败 → 回起点重扫');
+{
+    const zero = Object.fromEntries(CONDS.map((c) => [c, 0]));
+    const left = { 桂木灵卫: 1, 月神侍女: 0, 月龙: 0, 星衍术士: 1, 影月: 0 };   // cw1 12-13 实测那组
+    const R = (o) => G.needRescan(Object.assign({ why: 'finish', reason: '', allCondZero: false, rescanned: false, minutesLeft: 53 }, o));
+
+    ok('MOVE_FAIL_RESTART = 8（cw1 连失 15 次、cw2 只 6 次 → 8 正好分开）', G.MOVE_FAIL_RESTART === 8, String(G.MOVE_FAIL_RESTART));
+    ok('失败累加', G.moveFailStep(0, false) === 1 && G.moveFailStep(3, false) === 4);
+    ok('任何一次走通都清零（连续语义，不是累计）', G.moveFailStep(4, true) === 0 && G.moveFailStep(7, true) === 0);
+    ok('初值 undefined 也能起步', G.moveFailStep(undefined, false) === 1);
+
+    ok('正常走完 + 条件还剩 → 重扫', R({}) === true);
+    ok('条件全清 → 不重扫（直接领奖更划算）', R({ allCondZero: true }) === false);
+    ok('只重扫一次（rescanned）', R({ rescanned: true }) === false);
+    ok('人死了不重扫', R({ reason: 'dead' }) === false);
+    ok('复活后直接领奖，不重扫', R({ reason: 'revived' }) === false);
+    ok('到绝对截止不重扫', R({ reason: 'dungeon-deadline' }) === false);
+    ok('页面剩时间到阈值不重扫', R({ reason: 'dungeon-time' }) === false);
+    ok('硬兜底超时不重扫', R({ reason: 'timeout' }) === false);
+    ok('剩 8 分（重扫要走几十间）→ 不重扫', R({ minutesLeft: 8 }) === false);
+    ok('剩 10 分 → 允许重扫', R({ minutesLeft: 10 }) === true);
+    ok('读不到剩余时间 → 允许（交给 dfs 内部截止兜底）', R({ minutesLeft: null }) === true);
+    ok('失联触发的重扫不看收尾原因', G.needRescan({ why: 'restart', reason: 'move-stuck', allCondZero: false, rescanned: false, minutesLeft: 20 }) === true);
+    ok('失联但条件已清 → 仍不重扫', G.needRescan({ why: 'restart', reason: 'move-stuck', allCondZero: true, rescanned: false, minutesLeft: 20 }) === false);
+    ok('stuck / no-response / depth / move-stuck 四种收尾都允许重扫',
+        ['stuck', 'no-response', 'depth', 'move-stuck'].every((r) => R({ reason: r }) === true));
+    ok('cw1 那组条件算「没清完」', CONDS.filter((c) => left[c] !== 0).join(',') === '桂木灵卫,星衍术士');
+}
+
+console.log('[6] bymj-batch.js 接线检查（含证伪）');
 const SRC = fs.readFileSync(path.join(__dirname, 'bymj-local', 'bymj-batch.js'), 'utf8');
 function audit(src) {
     const out = [];
@@ -72,18 +101,33 @@ function audit(src) {
     if (!/conds-not-met/.test(src)) out.push('没有 conds-not-met 归类');
     // 旧写法：没有按钮就直接 no-button（不区分条件）
     if (/页面上没有「领取奖励」，无法领奖/.test(src)) out.push('还留着「无法领奖」的老写法');
+    // 移动层失联 → 回起点重扫
+    if (!/guard\.moveFailStep\(st\.moveFail, false\)/.test(src)) out.push('dfs 没统计移动层连续失败');
+    if (!/st\.needRestart = true/.test(src)) out.push('移动层失联后没置 needRestart');
+    if (!/guard\.MOVE_FAIL_RESTART/.test(src)) out.push('失联阈值没用 guard.MOVE_FAIL_RESTART');
+    if (!/await maybeRescan\(page\)/.test(src)) out.push('主流程没调用 maybeRescan');
+    if (!/clickLeaf\(page, '回到起点', true\)/.test(src)) out.push('重扫没点「回到起点」');
+    if (!/st\.visited\.clear\(\)/.test(src)) out.push('重扫后没清 visited（会在原地打转）');
+    if (!/page\.reload\(\{ waitUntil: 'domcontentloaded'/.test(src)) out.push('页面失联时没有 reload 兜底');
+    if (!/guard\.needRescan\(\{/.test(src)) out.push('重扫条件没用 guard.needRescan（缺次数/时间约束）');
     return out;
 }
 {
     const probs = audit(SRC);
-    if (!probs.length) ok('三条判据全部接上', true);
+    if (!probs.length) ok('三条旧止损 + 移动层重扫全部接上', true);
     else probs.forEach((p) => ok('接线: ' + p, false));
 }
 {
-    // 证伪：把「查条件」那行删掉，必须被扫出
-    const broken = SRC.replace(/\n\s*const blk = guard\.claimBlock\(c, dead, CONDS\);/, '');
+    // 证伪：把重扫调用删掉，必须被扫出
+    const broken = SRC.replace(/\n\s*await maybeRescan\(page\);/, '');
     const p = audit(broken);
-    ok('证伪：删掉 claimBlock 会被查出', p.some((s) => s.includes('没区分条件未清')), p.join(' | '));
+    ok('证伪：删掉 maybeRescan 调用会被查出', p.some((s) => s.includes('主流程没调用 maybeRescan')), p.join(' | '));
+}
+{
+    // 证伪：把移动层失败计数删掉，必须被扫出
+    const broken = SRC.replace(/st\.moveFail = guard\.moveFailStep\(st\.moveFail, false\);/g, '');
+    const p = audit(broken);
+    ok('证伪：删掉移动层失败计数会被查出', p.some((s) => s.includes('没统计移动层连续失败')), p.join(' | '));
 }
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);

@@ -43,10 +43,12 @@ t('传送兜底失败后会再试一次（不再一次定生死）', () => {
 
 console.log('\n[3] 奔月回退失败：连续语义 + 只放弃单条分支');
 t('进入子房间成功后清零 backFail', () => {
-    assert.ok(/if \(!\(await move\(page, dir\)\)\) \{ log\(`  ⚠ 点不动 \$\{dir\}`\); continue; \}\n\s*st\.backFail = 0;/.test(BYMJ), '进入成功没有清零');
+    // 12-13 起「点不动」分支要同时记 moveFail（移动层失联），所以这段从单行 continue 展开成多行；
+    // 断言守的还是那件事：进入成功 → 连续失败计数归零，然后才递归下一间。
+    assert.ok(/st\.moveFail = guard\.moveFailStep\(st\.moveFail, true\);\n\s*st\.backFail = 0;\n\s*await dfs\(page, nx, ny, depth \+ 1\);/.test(BYMJ), '进入成功没有清零');
 });
 t('回退成功后清零 backFail', () => {
-    assert.ok(/\} else \{\n\s*st\.backFail = 0;\n\s*\}/.test(BYMJ), '回退成功没有清零');
+    assert.ok(/\} else \{\n\s*st\.backFail = 0;\n\s*st\.moveFail = guard\.moveFailStep\(st\.moveFail, true\);\n\s*\}/.test(BYMJ), '回退成功没有清零');
 });
 t('阈值从 4 提到 8', () => {
     assert.ok(/if \(st\.backFail >= 8\)/.test(BYMJ), '阈值没改');
