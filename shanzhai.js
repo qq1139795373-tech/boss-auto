@@ -360,14 +360,27 @@ async function plantAll(page) {
         return true;
     }
     let stalls = 0;
+    // 开箱失败不再一次就整步报废：12-13 coldwind0 就是「开箱没读到包裹」直接 break，
+    // 空地 7 块全空、浇水与订单一并崩。允许重试一次，第 2 次仍失败才停。
+    let boxFails = 0;
     for (let round = 1; round <= 12 && empties > 0; round++) {
         const prev = empties;
+        if (boxFails > 0) {
+            // 上一轮开箱失败已把页面带离农场，先回去再继续
+            if (!(await openShanzhai(page))) break;
+            await sleep(1200);
+        }
         if (!(await openSeedDialog(page))) break;
         const rowText = await findDurianRow(page);
         if (!rowText) {
             console.log(`[播种] 第${round}轮: 无榴莲种子(空地${empties})，开顶级种子箱×${empties}`);
             await closeSeedDialog(page);
-            if (!(await useTopSeedBoxes(page, empties))) break;
+            if (!(await useTopSeedBoxes(page, empties))) {
+                if (++boxFails >= 2) { console.log('[播种] 连续 2 轮开箱失败，停止'); break; }
+                console.log(`[播种] 第${round}轮 开箱失败（第 ${boxFails} 次），回农场重试`);
+                continue;
+            }
+            boxFails = 0;
             if (!(await openSeedDialog(page))) break;
         } else {
             const m = rowText.match(/×\s*(\d+)/);
@@ -376,7 +389,12 @@ async function plantAll(page) {
             if (need > 0) {
                 console.log(`[播种] 第${round}轮: 空地${empties} 榴莲×${count}，开顶级种子箱×${need}`);
                 await closeSeedDialog(page);
-                if (!(await useTopSeedBoxes(page, need))) break;
+                if (!(await useTopSeedBoxes(page, need))) {
+                    if (++boxFails >= 2) { console.log('[播种] 连续 2 轮开箱失败，停止'); break; }
+                    console.log(`[播种] 第${round}轮 开箱失败（第 ${boxFails} 次），回农场重试`);
+                    continue;
+                }
+                boxFails = 0;
                 if (!(await openSeedDialog(page))) break;
             }
         }
@@ -829,17 +847,45 @@ async function fillBoxQty(page, m) {
     return !(await getPageText(page)).includes('自定义数量');
 }
 
+// 包裹页「已渲染」判定：只读到标题「包裹」两个字不算打开。
+// 2026-12-13 18:00 coldwind0 实证：点「包裹」后固定等 1.5 秒读一次文本，只拿到标题
+// `… 包裹 `，被判「未打开」→ 播种 0/7 → 浇水/订单连锁失败，整步 609 秒；而紧随其后
+// 那行日志却完整打印了包裹内容（装备/药水/道具/宝箱/材料…白の银月弯刀…），
+// 证明包裹其实打开了、只是渲染没跟上。
+const BAG_TABS = ['装备', '药水', '道具', '宝箱', '材料', '宝石', '附魔卡', '宠物', '其他'];
+function bagReady(text) {
+    const s = String(text || '');
+    if (s.includes('负重') || s.includes('详情')) return true;
+    return BAG_TABS.filter((k) => s.includes(k)).length >= 2;
+}
+
+// 等包裹页渲染完成：每次 2 秒、最多 5 次（与项目统一的「等渲染」口径一致）；
+// 第 2 次仍未就绪就再点一次「包裹」（第一次点击可能落在页面切换的空档里）。
+async function waitBagOpen(page) {
+    let t = '';
+    for (let i = 1; i <= 5; i++) {
+        await sleep(2000);
+        t = await getPageText(page);
+        if (bagReady(t)) {
+            if (i > 1) console.log(`[开箱] 包裹等 ${i * 2}s 才渲染出来`);
+            return { ok: true, text: t };
+        }
+        if (i === 2) await jsClick(page, '包裹');
+    }
+    return { ok: false, text: t };
+}
+
 async function openBoxBag(page) {
     if (!(await exitShanzhai(page))) {
         console.log('[开箱] 离开山寨失败');
         await page.screenshot({ path: 'shanzhai-box-exit-fail.png' }).catch(() => {});
         return false;
     }
-    let ok = await clickText(page, '包裹', 3000);
+    const ok = await clickText(page, '包裹', 3000);
     if (!ok) await jsClick(page, '包裹');
-    await sleep(1500);
-    let t = await getPageText(page);
-    if (!t.includes('负重') && !t.includes('详情')) {
+    const bag = await waitBagOpen(page);
+    let t = bag.text;
+    if (!bag.ok) {
         console.log('[开箱] 未打开包裹:', t.substring(0, 100));
         await page.screenshot({ path: 'shanzhai-box-bag-fail.png' }).catch(() => {});
         return false;
@@ -1128,5 +1174,5 @@ async function run() {
 if (require.main === module) {
     run();
 } else {
-    module.exports = { doWater, readGrowMinutes, fmtMin };
+    module.exports = { doWater, readGrowMinutes, fmtMin, bagReady };
 }
