@@ -450,6 +450,22 @@ function bagOpened(t) {
     return /包裹/.test(flat) && /(装备[\s\S]{0,10}药水|材料[\s\S]{0,10}宝石)/.test(flat);
 }
 
+// 包裹浮层处于「加载中」（已点开，页签还没渲染）：如「包裹 加载中... 负重：0/0」。
+// ★ 2026-12-16 复盘（12-15 大号攻城 0 杀）：旧判据只认页签组，加载中的包裹被判成「没打开」：
+//   ① openBagPanel 1.2 秒等不到页签就报 no-bag；
+//   ② healBlood 失败分支调 closeBagPanel，它也判 !bagOpened 直接返回「已关」，
+//      其实包裹浮层已经弹出、随后渲染完盖住页面 → 之后整场读不到怪、点不到「刷新」（30 分钟 0 杀）。
+//   所以「加载中」同样算浮层在页面上：打开时要等它渲染完，关的时候必须把它关掉。
+function bagLoading(t) {
+    const flat = (t || '').replace(/\s+/g, '');
+    return /包裹/.test(flat) && /(加载中|负重[:：]\d)/.test(flat);
+}
+
+// 包裹浮层是否还盖在页面上（页签已渲染，或还在加载中）
+function bagPanelOn(t) {
+    return bagOpened(t) || bagLoading(t);
+}
+
 // 在「名称所在的那一行」里点某个按钮（'使用' / '详情'）。
 // 不能直接点 '使用'：列表里每一行都有「使用」，点第一个就会用错药（第一行是「小体力豆」）。
 //
@@ -573,31 +589,51 @@ async function rowQuantity(page, name) {
 async function closeBagPanel(page, { log = () => { } } = {}) {
     for (let i = 0; i < 3; i++) {
         let t = await visibleText(page);
-        if (!bagOpened(t)) return true;
+        if (!bagPanelOn(t)) return true;   // 页签态或加载中都算浮层还在，必须关
+        // 加载中先等它渲染出页签/关闭按钮（最多约 2.5 秒），别对着半截页面乱点
+        if (bagLoading(t) && !bagOpened(t)) {
+            for (let k = 0; k < 5 && bagLoading(t) && !bagOpened(t); k++) {
+                await sleep(500);
+                t = await visibleText(page);
+            }
+            if (!bagPanelOn(t)) return true;
+        }
         if (!(await clickTextReal(page, '关闭'))) await clickByText(page, '关闭', { exact: true });
         await sleep(900);
         t = await visibleText(page);
-        if (!bagOpened(t)) return true;
+        if (!bagPanelOn(t)) return true;
         // 左上角返回箭头（队伍面板就是 (19,20) 那个位置）
         await page.mouse.click(19, 20).catch(() => { });
         await sleep(1000);
         t = await visibleText(page);
-        if (!bagOpened(t)) return true;
+        if (!bagPanelOn(t)) return true;
         // 「包裹/背包」按钮再点一次：多数页面是开/关切换
         for (const nm of ['包裹', '背包']) {
             if (!t.includes(nm)) continue;
             await clickByText(page, nm, { exact: true });
             await sleep(1100);
             t = await visibleText(page);
-            if (!bagOpened(t)) return true;
+            if (!bagPanelOn(t)) return true;
         }
         await page.keyboard.press('Escape').catch(() => { });
         await sleep(900);
     }
     const left = await visibleText(page);
-    const ok = !bagOpened(left);
+    const ok = !bagPanelOn(left);
     if (!ok) log(`背包关不掉，页面: ${left.replace(/\s+/g, ' ').substring(0, 120)}`);
     return ok;
+}
+
+// 点开包裹后轮询等渲染完：已出页签 → 返回；还在加载中 → 继续等（最多 ms）；既没页签也不加载 → 返回当前文本
+async function waitBagOpen(page, ms = 6000) {
+    await sleep(800);
+    const end = Date.now() + ms;
+    let t = await visibleText(page);
+    while (!bagOpened(t) && bagLoading(t) && Date.now() < end) {
+        await sleep(500);
+        t = await visibleText(page);
+    }
+    return t;
 }
 
 // 打开背包：副本里叫「背包」，主城/野区在首页叫「包裹」。两个都试，认「使用+详情」
@@ -608,16 +644,18 @@ async function openBagPanel(page, { inDungeon = false, log = () => { } } = {}) {
     for (const name of order) {
         if (!t.includes(name)) continue;
         await clickByText(page, name, { exact: true });
-        await sleep(1200);
-        t = await visibleText(page);
+        t = await waitBagOpen(page, 6000);
         if (bagOpened(t)) { log(`已打开「${name}」`); return true; }
-        // 有些页面「背包/包裹」是带角标的链接，精确匹配不到时放宽一次
-        await clickByText(page, name, { exact: false });
-        await sleep(1200);
-        t = await visibleText(page);
-        if (bagOpened(t)) { log(`已打开「${name}」(模糊)`); return true; }
+        // 仍是加载中 = 已点开只是渲染慢：**不能再点一次**（再点是开关会把它关掉）→ 直接交调用方按加载中浮层关掉
+        if (!bagLoading(t)) {
+            // 有些页面「背包/包裹」是带角标的链接，精确匹配不到时放宽一次
+            await clickByText(page, name, { exact: false });
+            t = await waitBagOpen(page, 4000);
+            if (bagOpened(t)) { log(`已打开「${name}」(模糊)`); return true; }
+        }
     }
-    log(`打不开背包，页面: ${t.replace(/\s+/g, ' ').substring(0, 120)}`);
+    if (bagLoading(t)) log(`包裹一直加载中（已等约 6 秒），页面: ${t.replace(/\s+/g, ' ').substring(0, 120)}`);
+    else log(`打不开背包，页面: ${t.replace(/\s+/g, ' ').substring(0, 120)}`);
     return false;
 }
 
@@ -992,7 +1030,7 @@ module.exports = {
     recoverDungeon, closeSweepPopup, clickAndVerify, clickByText, clickTextReal, visibleText, dismissPopups,
     readRewardToast, claimEvidence, claimEvidenceIn, remainTimes, sleep, backToCityView,
     readBlood, inFightPanel, healBlood, bloodAction, bloodItemGone, ensureListView,
-    openBagPanel, closeBagPanel, gotoPotionTab, useStaminaItem,
+    openBagPanel, closeBagPanel, gotoPotionTab, useStaminaItem, bagOpened, bagLoading, bagPanelOn,
     // 药水页细分步骤（探针用）
     clickBtnInRow, clickUseInRow, realClick, clickOnceAndCheck, rowQuantity, rereadBagQuantity,
     detailPopupRect, detailPopupOpen, popupQuantity, clickInDetailPopup, closeDetailPopup,

@@ -536,7 +536,13 @@ async function closePopup(page, t = '') {
 async function refreshList(page, wait = 2500) {
     // 12-05 复盘：boss(1) 30 分钟零怪，日志里只有「可见 N 只都试过了，刷新列表」，
     // 分不清是「刷新按钮点不到」还是「列表真的空」。把点击结果打出来，两种情况立刻分家。
-    const hit = await clickText(page, '刷新', 3000);
+    let hit = await clickText(page, '刷新', 3000);
+    if (!hit) {
+        // ★ 12-16（12-15 大号 0 杀复盘）：刷新按钮不在页面上，多半是有包裹浮层盖着
+        //   （包裹加载中被 closeBagPanel 误判成「已关」，随后渲染完盖住页面 30 分钟）。
+        //   先关一次包裹浮层再补点一次，别让整场耗在「没点到刷新」上。
+        if (await drain.closeBagPanel(page, { log })) hit = await clickText(page, '刷新', 3000);
+    }
     if (!hit) log('⚠ 刷新列表：没点到「刷新」（按钮不可见或不在本页）');
     await sleep(wait);
     return hit;
