@@ -186,10 +186,35 @@ async function grabToast(page, keys, timeout = 3500) {
     return null;
 }
 
+// 山寨农场地块区「已渲染」判定：顶部看到「一键收获」只说明页面框架出来了。
+// 2026-12-16 18:00 cw8 实证：开箱后重进农场，openShanzhai 见到「一键收获」就返回，
+// 1ms 后找叶子「播种」得到 none，7 块空地漏种；13 秒后页面才出现「空地(空地) 播种…」。
+// 地块区至少出现一处（空地 / 生长 / 可收 / 成熟）才算可操作；顶部统计「播种 0/10」不算。
+function farmReady(text) {
+    const s = String(text || '');
+    if (!s.includes('一键收获')) return false;
+    return /空地|生长|可收|成熟/.test(s);
+}
+
+// 等地块区渲染：最多 8 次 × 1.5 秒（约 12 秒），与进本/开箱「等渲染」口径一致
+async function waitFarmReady(page, tries = 8, gap = 1500) {
+    let t = '';
+    for (let i = 1; i <= tries; i++) {
+        t = await getPageText(page);
+        if (farmReady(t)) {
+            if (i > 1) console.log(`[山寨] 农场地块等 ${((i - 1) * gap / 1000).toFixed(1)}s 才渲染出来`);
+            return true;
+        }
+        await sleep(gap);
+    }
+    console.log('[山寨] 农场地块未渲染:', (t || '').substring(0, 100).replace(/\s+/g, ' '));
+    return false;
+}
+
 async function openShanzhai(page) {
     for (let i = 0; i < 8; i++) {
         let t = await getPageText(page);
-        if (t.includes('一键收获')) return true;
+        if (t.includes('一键收获')) return await waitFarmReady(page);
         let ok = await clickLeaf(page, '山寨');
         if (!ok) ok = await clickText(page, '山寨', 3000);
         if (!ok) {
@@ -200,7 +225,7 @@ async function openShanzhai(page) {
         }
         await sleep(2000);
         t = await getPageText(page);
-        if (t.includes('一键收获')) return true;
+        if (t.includes('一键收获')) return await waitFarmReady(page);
     }
     console.log('打开山寨失败:', (await getPageText(page)).substring(0, 200));
     await page.screenshot({ path: 'shanzhai-open-fail.png' }).catch(() => {});
@@ -218,52 +243,71 @@ async function doHarvest(page) {
 }
 
 async function clickSowButton(page) {
-    return await page.evaluate(() => {
-        const cands = [...document.querySelectorAll('body *')].filter(el => {
-            const s = (el.textContent || '').trim();
-            const r = el.getBoundingClientRect();
-            return el.children.length === 0 && s === '播种' && r.width > 0 && r.height > 0;
-        });
-        if (!cands.length) return 'none';
-        let el = cands.find(e => {
-            let p = e.parentElement;
-            for (let d = 0; d < 5 && p; d++, p = p.parentElement) {
-                if ((p.textContent || '').includes('空地')) return true;
+    // 12-16 cw8：地块区未渲染时 evaluate 一次就返回 none → 整步播种判死。
+    // 改成轮询等按钮出现（最多 8 次 × 1.5 秒），出现即点，只点一次。
+    for (let i = 1; i <= 8; i++) {
+        const r = await page.evaluate(() => {
+            const cands = [...document.querySelectorAll('body *')].filter(el => {
+                const s = (el.textContent || '').trim();
+                const r = el.getBoundingClientRect();
+                return el.children.length === 0 && s === '播种' && r.width > 0 && r.height > 0;
+            });
+            if (!cands.length) return 'none';
+            let el = cands.find(e => {
+                let p = e.parentElement;
+                for (let d = 0; d < 5 && p; d++, p = p.parentElement) {
+                    if ((p.textContent || '').includes('空地')) return true;
+                }
+                return false;
+            });
+            if (!el) el = cands[cands.length - 1];
+            const opts = { bubbles: true, cancelable: true, view: window };
+            for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click']) {
+                el.dispatchEvent(new MouseEvent(type, opts));
             }
-            return false;
+            return 'clicked';
         });
-        if (!el) el = cands[cands.length - 1];
-        const opts = { bubbles: true, cancelable: true, view: window };
-        for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click']) {
-            el.dispatchEvent(new MouseEvent(type, opts));
+        if (r === 'clicked') {
+            if (i > 1) console.log(`[播种] 播种按钮等 ${((i - 1) * 1.5).toFixed(1)}s 才出现`);
+            return 'clicked';
         }
-        return 'clicked';
-    });
+        await sleep(1500);
+    }
+    return 'none';
 }
 
 async function countEmptyPlots(page) {
-    if (!(await getPageText(page)).includes('一键收获')) return -1;
-    return await page.evaluate(() => {
-        const cands = [...document.querySelectorAll('body *')].filter(el => {
-            const s = (el.textContent || '').trim();
-            const r = el.getBoundingClientRect();
-            return el.children.length === 0 && s === '播种' && r.width > 0 && r.height > 0;
-        });
-        let n = 0;
-        for (const el of cands) {
-            let p = el.parentElement;
-            for (let d = 0; d < 5 && p; d++, p = p.parentElement) {
-                if ((p.textContent || '').includes('空地')) { n++; break; }
-            }
+    // 读不到地块区时返回 -1（未就绪/不在农场页），不能当成「0 块空地」静默跳过
+    for (let i = 1; i <= 4; i++) {
+        const t = await getPageText(page);
+        if (farmReady(t)) {
+            return await page.evaluate(() => {
+                const cands = [...document.querySelectorAll('body *')].filter(el => {
+                    const s = (el.textContent || '').trim();
+                    const r = el.getBoundingClientRect();
+                    return el.children.length === 0 && s === '播种' && r.width > 0 && r.height > 0;
+                });
+                let n = 0;
+                for (const el of cands) {
+                    let p = el.parentElement;
+                    for (let d = 0; d < 5 && p; d++, p = p.parentElement) {
+                        if ((p.textContent || '').includes('空地')) { n++; break; }
+                    }
+                }
+                return n;
+            });
         }
-        return n;
-    });
+        if (!t.includes('一键收获')) return -1;
+        await sleep(1000);
+    }
+    return -1;
 }
 
 async function openSeedDialog(page) {
     const sow = await clickSowButton(page);
     if (sow !== 'clicked') {
         console.log(`[播种] 找不到播种按钮(${sow})`);
+        await page.screenshot({ path: 'shanzhai-sow-btn-missing.png' }).catch(() => {});
         return false;
     }
     const start = Date.now();
@@ -363,6 +407,19 @@ async function plantAll(page) {
     // 开箱失败不再一次就整步报废：12-13 coldwind0 就是「开箱没读到包裹」直接 break，
     // 空地 7 块全空、浇水与订单一并崩。允许重试一次，第 2 次仍失败才停。
     let boxFails = 0;
+    // 种子选择框打不开同样不一次判死（12-16 cw8：开箱回农场后页面未渲染完就判 none）：
+    // 清掉可能半开的弹窗、回农场再等一轮，第 2 次仍失败才停。
+    let dialogFails = 0;
+    const dialogFail = async () => {
+        if (++dialogFails >= 2) {
+            console.log('[播种] 连续 2 轮打不开种子选择框，停止');
+            return 'stop';
+        }
+        console.log(`[播种] 种子选择框未弹出（第 ${dialogFails} 次），回农场重试`);
+        await closeSeedDialog(page);
+        if (!(await openShanzhai(page))) return 'stop';
+        return 'retry';
+    };
     for (let round = 1; round <= 12 && empties > 0; round++) {
         const prev = empties;
         if (boxFails > 0) {
@@ -370,7 +427,11 @@ async function plantAll(page) {
             if (!(await openShanzhai(page))) break;
             await sleep(1200);
         }
-        if (!(await openSeedDialog(page))) break;
+        if (!(await openSeedDialog(page))) {
+            if ((await dialogFail()) === 'stop') break;
+            continue;
+        }
+        dialogFails = 0;
         const rowText = await findDurianRow(page);
         if (!rowText) {
             console.log(`[播种] 第${round}轮: 无榴莲种子(空地${empties})，开顶级种子箱×${empties}`);
@@ -381,7 +442,11 @@ async function plantAll(page) {
                 continue;
             }
             boxFails = 0;
-            if (!(await openSeedDialog(page))) break;
+            if (!(await openSeedDialog(page))) {
+                if ((await dialogFail()) === 'stop') break;
+                continue;
+            }
+            dialogFails = 0;
         } else {
             const m = rowText.match(/×\s*(\d+)/);
             const count = m ? parseInt(m[1], 10) : null;
@@ -395,7 +460,11 @@ async function plantAll(page) {
                     continue;
                 }
                 boxFails = 0;
-                if (!(await openSeedDialog(page))) break;
+                if (!(await openSeedDialog(page))) {
+                    if ((await dialogFail()) === 'stop') break;
+                    continue;
+                }
+                dialogFails = 0;
             }
         }
         const ok = await clickDurianOneKey(page);
@@ -1174,5 +1243,5 @@ async function run() {
 if (require.main === module) {
     run();
 } else {
-    module.exports = { doWater, readGrowMinutes, fmtMin, bagReady };
+    module.exports = { doWater, readGrowMinutes, fmtMin, bagReady, farmReady };
 }
