@@ -1119,8 +1119,18 @@ async function runTaskByWalk(page, task, hint) {
         // 用户告知的 walk 里已经指明了是哪只怪掉这个材料（hint.monster），直接按怪名打。
         // 不再读掉落预览验证 —— 10-30 boss1 铁矿石实证：同一只偷矿者第一次读「掉落含铁矿石」
         // 开打，第二次读失败就判「不掉」跳过，整层直接放弃（走图击杀 1 只、进度停在 0/3）。
-        const r = await pickAndFight(page, { type: 'kill', target: hint.monster, name });
-        if (!r) { console.log(`[${name}] 这层没有${hint.monster}，停`); break; }
+        let r = await pickAndFight(page, { type: 'kill', target: hint.monster, name });
+        if (!r) {
+            // ★ 2026-12-18 cw2 实证：12 层杀到第 7 只后单次读成「这层没有偷矿者」就收工，停在 2/3 差 1 块；
+            //   野区怪常驻可无限打（用户 10-26），刚关结算弹窗那一瞬怪列表还没渲染完 → 单次读空不能当没怪。
+            //   等 2 秒再读，连续 3 次都没有才算真没有（含战斗本身返回 null 的情况）。
+            for (let w = 1; w <= 3 && !r; w++) {
+                await sleep(2000);
+                r = await pickAndFight(page, { type: 'kill', target: hint.monster, name });
+                if (r) console.log(`[${name}] 等 ${w * 2}s 后重新读到${hint.monster}`);
+            }
+            if (!r) { console.log(`[${name}] 连续等 3 次仍没有${hint.monster}，停`); break; }
+        }
         kills++;
         if (kills % 4 === 0) {
             const lt = await openDailyList(page);

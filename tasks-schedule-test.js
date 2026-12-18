@@ -105,9 +105,9 @@ t('19:56 之后不再当 dusk（赶不上 20:00 了）', () => {
     assert.strictEqual(resolveMode(19, 56, 2), 'skip');
     assert.strictEqual(resolveMode(19, 59, 2), 'skip');
 });
-t('20:00~20:30 周二/六 是 gongcheng，其他星期是 skip', () => {
-    assert.strictEqual(resolveMode(20, 0, 2), 'gongcheng');
-    assert.strictEqual(resolveMode(20, 30, 6), 'gongcheng');
+t('20:00~20:30 周二/六 也已 skip（12-17 公告：怪物攻城下线，不再自动派 gongcheng）', () => {
+    assert.strictEqual(resolveMode(20, 0, 2), 'skip');
+    assert.strictEqual(resolveMode(20, 30, 6), 'skip');
     assert.strictEqual(resolveMode(20, 31, 2), 'skip');
     assert.strictEqual(resolveMode(20, 0, 0), 'skip');
 });
@@ -137,8 +137,7 @@ t('★ workflow_dispatch 的 boolean 输入落到 env 是 "false" 字符串，�
     assert.strictEqual(gongchengWaitEnabled(String(true)), true);
 });
 
-console.log('[8] dawn 窗口延长到 03:00（11-22：加入奔月/海盗王后整趟变长）');
-t('0:00 / 0:30 / 1:00 / 2:00 / 2:59 全部判为 dawn', () => {
+console.log('[8] dawn 窗口延长到 03:00（11-22：加入奔月/海盗王后整趟变长）');t('0:00 / 0:30 / 1:00 / 2:00 / 2:59 全部判为 dawn', () => {
     const cases = [[0, 0], [0, 30], [0, 59], [1, 0], [2, 0], [2, 59]];
     for (const [h, m] of cases) {
         assert.strictEqual(resolveMode(h, m, 2), 'dawn', `${h}:${m} 不是 dawn`);
