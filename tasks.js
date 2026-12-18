@@ -29,27 +29,22 @@ function acquireAccountLock() {
 //   00:00-02:59 → 每日签到（signin.js，已签自动跳过）→ 竞技场（不限地点，先打省一次移动）
 //                 → 奔月秘境（长安，bymj-batch.js，57 间房 DFS 全图，大号打月神/小号跳）
 //                 → 镇妖塔（泉州，zhenyaota.js，每天 1 次）
-//                 → 海盗王的诅咒（马六甲，hdwang-batch.js，四项条件各 3 只）
 //                 → 钓鱼（威尼斯码头，顺路补体力宝）
 //                 → 附魔秘境（fmsj.js，威尼斯铁匠铺→附魔师，只跑大号）
 //                 → 秘宝抽奖（mibao.js，免费银贝箱，同在威尼斯）
 //                 → 基德宝藏（阿姆斯特丹）+ 炼器窟（伦敦）——同属北海，连着跑省一次出航
 //                 → 每日任务（daily.js，内部自己串子任务）
-//                 ★ 这条线是「一路向西不回头」：东亚 → 东南亚 → 地中海 → 北海。
+//                 ★ 12-17 公告：移除海盗王副本 → 「海盗王的诅咒」已从本线剔除（脚本文件保留）。
+//                   奔月/基德新增扫荡：脚本进本有「扫荡」就走扫荡，没有自动回退手动打本。
+//                 ★ 这条线是「一路向西不回头」：东亚 → 地中海 → 北海。
 //                   11-22 加入奔月/海盗王后重排过，别再把炼器窟挪回开头，否则每天多跑两三趟船。
 //                 ★ 窗口 0:00-2:59 只管「能不能起跑」，运行本身没有时长上限，会一路跑完。
 //   18:00-18:30 → 山寨农场 → 邮件领取（mail.js，领取所有+确定+返回）
-//                  ★ 周二/周六：这两步做完后原地等到 19:55 提前出发，在同一趟里打怪物攻城
-//                    （用户 11-22 要求：这两天牺牲 18:00-20:00 的刷怪时间；
-//                      11-24 追加：19:55 就走，别等 20:00 才开始登录出航，否则 20:02 才到城门）
-//                    代价是本进程不退出 → 后面的 Run Boss / Run Farm 顺延到攻城结束（约 20:30）才开始。
-//                    关闭等待：GONGCHENG_WAIT=false（派发时传参，别去页面上取消 run——
-//                    取消会把同一趟的刷怪一起砍掉；11-19~11-22 那 4 次 cancelled 就是这么没的）
-//   20:00-20:30 → 怪物攻城（只在周二/六；现在由 18:00 那趟等过来，独立派发已不使用）
+//                 ★ 12-17 公告：怪物攻城下线改「帮战攻城」→ 周二/六 不再等 19:55 打攻城。
 //   其他时间    → 跳过（中午 11:30 那趟由 index.js 自己的闸门打 boss；boss.yml 里另有一道
 //                  form job 先组 5 人队，所以本流程不用管组队）
 // 任务跑完正常退出，交给 boss.yml 后面的 Run Boss / Run Farm（刷怪到6小时上限）
-// TASKS_MODE=dawn|dusk|gongcheng|skip 可强制指定，auto(默认)=按时间
+// TASKS_MODE=dawn|dusk|gongcheng|skip 可强制指定，auto(默认)=按时间（gongcheng 仅剩余手动验证入口）
 
 const MODE = (process.env.TASKS_MODE || 'auto').toLowerCase();
 // 账号/密码唯一解析入口（大号 coldwind 与小号 coldwindN 密码不同，见 account-pass.js）
@@ -78,7 +73,8 @@ function resolveMode(hour, min, day) {
     //   最晚 18:06 才启动；再叠上 runner 排队（高峰期几十分钟不奇怪），卡死 18:30 就等于
     //   某天排队久了整趟山寨+邮件+攻城全丢。放宽到 19:55 后，晚到也能接上并赶上 20:00 攻城。
     if (hour === 18 || (hour === 19 && min <= 55)) return 'dusk';
-    if (hour === 20 && min <= 30 && (day === 2 || day === 6)) return 'gongcheng';
+    // 12-17 公告：怪物攻城下线（改帮战攻城）→ 20:00-20:30 不再自动派 gongcheng
+    // （TASKS_MODE=gongcheng 强制入口保留，仅供 gc_mode 验证）
     return 'skip';
 }
 
@@ -260,14 +256,13 @@ async function main() {
     // 每日签到（幂等：已显示"今日已签到"直接跳过；只在dawn窗口登录，其他时间不登录）
     if (mode === 'dawn') {
         // ★ dawn 的顺序按「一条不回头的地理环线」排，不按任务大小排：
-        //   东亚（长安·奔月 → 泉州·镇妖塔）→ 东南亚（马六甲·海盗王）
-        //   → 地中海（威尼斯：钓鱼 → 附魔秘境 → 秘宝抽奖）
+        //   东亚（长安·奔月 → 泉州·镇妖塔）→ 地中海（威尼斯：钓鱼 → 附魔秘境 → 秘宝抽奖）
         //   → 北海（阿姆斯特丹·基德 → 伦敦·炼器窟）→ 收尾（每日任务，daily.js 内部还会串子任务）。
         //   11-22 重排过一次：原来炼器窟排在开头（与竞技场同在伦敦），加入长安/马六甲两个副本后，
         //   那样会变成「伦敦→东亚→东南亚→地中海→北海」的来回折返，每天多跑两三趟船。
         //   现在一路向西推进，全程不回头。
         const acc = process.env.GAME_ACCOUNT || '';
-        // 奔月 / 海盗王两个是批量脚本（内部按 ACCOUNTS 逐号登录），吃的不是 GAME_ACCOUNT。
+        // 奔月是批量脚本（内部按 ACCOUNTS 逐号登录），吃的不是 GAME_ACCOUNT。
         // CI 每个 runner 只管一个号，所以只传当前这一个。
         const batchEnv = { ACCOUNTS: acc };
         const steps = [
@@ -281,8 +276,6 @@ async function main() {
             ['奔月秘境', 'bymj-local/bymj-batch.js', batchEnv],
             // 镇妖塔：泉州 ★守塔武僧，每天 1 次，一局打到死为止（约 3 分钟）。长安 → 泉州同属中国区域
             ['镇妖塔', 'zhenyaota.js'],
-            // 海盗王的诅咒：马六甲 → 渔村 → NPC 玛拉玛，四项条件各 3 只，实测 3~5 分钟
-            ['海盗王的诅咒', 'hdwang-local/hdwang-batch.js', batchEnv],
             // 钓鱼：到威尼斯码头（饵料在此购买，0:00 顺路查背包补体力宝）
             ['钓鱼', 'fish.js'],
         ];
@@ -301,35 +294,10 @@ async function main() {
         steps.push(['每日任务', 'daily.js']);
         for (const [n, s, e] of plan(steps)) await runStep(n, s, e);
     } else if (mode === 'dusk') {
-        // 攻城判定要在 plan() 之前做完：决定这一趟到底几步（周二/六是 3 步，其余 2 步）
-        const gc = !gongchengWaitEnabled(process.env.GONGCHENG_WAIT)
-            ? { action: 'off', waitMs: 0, reason: 'GONGCHENG_WAIT 已显式关闭，本次不等攻城' }
-            : gongchengPlan();
-        // 攻城脚本没入库时（CI 上没有 gongcheng.js）就别等这 2 小时了：
-        // 白占 2 小时 runner、又刷不了怪，最后还打印一句「本机没有这个脚本，跳过」，双输。
-        const gcReady = existsSync('gongcheng.js');
-        const doGc = (gc.action === 'wait' || gc.action === 'run') && gcReady;
-        if (!gcReady && (gc.action === 'wait' || gc.action === 'run')) {
-            console.log('[tasks] 攻城脚本 gongcheng.js 不在本机 → 不等 20:00，直接结束本趟任务');
-        }
-        const steps = [['山寨农场', 'shanzhai.js'], ['邮件领取', 'mail.js']];
-        if (doGc) steps.push(['怪物攻城', 'gongcheng.js']);
-        plan(steps);
-        await runStep('山寨农场', 'shanzhai.js');
-        await runStep('邮件领取', 'mail.js');
-        if (doGc) {
-            if (gc.action === 'wait') {
-                console.log(`[tasks] 攻城判定：${gc.reason} —— 这段时间不打怪，等它`);
-                await waitWithKeepAlive(gc.waitMs, process.env.GAME_ACCOUNT || '');
-                console.log('[tasks] 到 19:55，提前出发：先登录出航站到城门，20:00 开怪立刻点');
-            } else {
-                console.log(`[tasks] 攻城判定：${gc.reason}`);
-            }
-            await runStep('怪物攻城', 'gongcheng.js');
-        } else {
-            console.log(`[tasks] 本次不打攻城：${gc.reason}`);
-        }
+        // 12-17 公告：怪物攻城下线（改帮战攻城）→ 这趟只跑山寨+邮件，不再等 19:55 / 不调 gongcheng.js
+        for (const [n, s] of plan([['山寨农场', 'shanzhai.js'], ['邮件领取', 'mail.js']])) await runStep(n, s);
     } else if (mode === 'gongcheng') {
+        // 仅 TASKS_MODE=gongcheng 强制验证（boss.yml 的 gc_mode）走这里
         for (const [n, s] of plan([['怪物攻城', 'gongcheng.js']])) await runStep(n, s);
     } else if (MODE === 'skip') {
         console.log('[tasks] 强制跳过任务(TASKS_MODE=skip)');

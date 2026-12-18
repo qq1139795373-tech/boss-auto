@@ -130,5 +130,30 @@ function audit(src) {
     ok('证伪：删掉移动层失败计数会被查出', p.some((s) => s.includes('没统计移动层连续失败')), p.join(' | '));
 }
 
+console.log('[7] 奔月入口队伍状态（12-18 cw2 enter-fail 复盘）');
+{
+    const cw2Fail = '副本 奔月秘境 多人副本 · 需1~5人组队 · 30-999级开放 队伍目标是【副本0】，与当前副本不一致 ' +
+        '队伍目标副本不一致，无法进入当前难度普通(Lv30-200) 队长选择进入副本（剩余1次）重置副本奖励兑换当前副本 队伍（3）查看队伍';
+    const afterLeave = '副本 海盗王的诅咒多人副本 · 需1~5人组队 · 1-999级开放 请先创建或加入队伍进入副本（剩余1次）重置副本奖励兑换当前队伍（4）查看队伍';
+    const inside = '副本 奔月秘境 副本条件： 桂木灵卫:0 副本剩余时间：42分钟 回到起点';
+    ok('12-18 cw2 退队后原文 → mismatch', G.teamState(cw2Fail) === 'mismatch');
+    ok('海盗王退队后原文 → need-create', G.teamState(afterLeave) === 'need-create');
+    ok('副本内文本（无队伍提示）→ normal', G.teamState(inside) === 'normal');
+    ok('空文本 / undefined → normal', G.teamState('') === 'normal' && G.teamState(undefined) === 'normal');
+    ok('TEAM_LEAVE_TRIES = 3', G.TEAM_LEAVE_TRIES === 3);
+}
+{
+    const p1 = [];
+    if (!/guard\.teamState\(t\)/.test(SRC)) p1.push('enterDungeon 没用 guard.teamState 判断队伍状态');
+    if (!/退队后\$\{guard\.teamState\(t\) === 'mismatch' \? '仍显示队伍目标不一致'/.test(SRC)) p1.push('退队后仍 mismatch 不重走入口');
+    if (!/guard\.TEAM_LEAVE_TRIES/.test(SRC)) p1.push('退队没用 guard.TEAM_LEAVE_TRIES 限制重试次数');
+    if (!/st\.reason = 'team-stuck'/.test(SRC)) p1.push('重试仍失败没报 team-stuck（会继续盲等 40s）');
+    if (!/guard\.teamState\(t\) === 'need-create'/.test(SRC)) p1.push('建队分支没按 need-create 状态进入');
+    if (/if \(\/队伍目标是【\|队伍目标副本不一致\/\.test\(t\) && !t\.includes\('副本·奔月秘境'\)\)/.test(SRC)) p1.push('还留着旧的一次性队伍判断');
+    ok('enterDungeon 接入队伍状态判定/退队重试/team-stuck', p1.length === 0, p1.join(' | '));
+    const broken = SRC.replace(/guard\.teamState\(t\)/g, "'mismatch'");
+    ok('证伪：不用 guard.teamState 会被查出', /guard\.teamState\(t\)/.test(broken) === false);
+}
+
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

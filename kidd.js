@@ -744,6 +744,8 @@ async function runArm(page, arm, tagPrefix = '') {
 }
 
 // 扫荡：进入副本后页头「回到起点」左侧若有「扫荡」，一键扫完（按钮逻辑同炼器窟）
+// 返回 { ok, why, popupStuck }：ok=true 扫荡已生效（系统保证三线全清）；
+//   弹窗关不掉只算 popupStuck，绝不倒推扫荡失败去白跑手动清怪。
 async function trySweep(page) {
     let t0 = await getPageText(page);
     let waited = 0;
@@ -759,14 +761,14 @@ async function trySweep(page) {
         const seg = i >= 0 ? t0.slice(i, i + 100).replace(/\s+/g, ' ') : '(页面无副本条件行)';
         console.log(`未见扫荡入口，走手动清怪流程 | ${seg} | 回到起点=${t0.includes('回到起点')} 退出副本=${t0.includes('退出副本')} 领取奖励=${t0.includes('领取奖励')} 文本长=${t0.length}`);
         await page.screenshot({ path: 'kidd-no-sweep.png' }).catch(() => {});
-        return false;
+        return { ok: false, why: 'no-entry' };
     }
     console.log('发现扫荡入口，点击扫荡...');
     let ok = await clickLeaf(page, '扫荡');
     if (!ok) ok = await jsClick(page, '扫荡');
     if (!ok) {
         console.log('扫荡入口点击失败');
-        return false;
+        return { ok: false, why: 'click-failed' };
     }
     let txt = '';
     for (let w = 0; w < 8; w++) {
@@ -776,19 +778,19 @@ async function trySweep(page) {
     }
     if (!txt.includes('扫荡收获') && !txt.includes('扫荡成功')) {
         console.log('未出现扫荡结果，页面:', txt.substring(0, 150).replace(/\s+/g, ' '));
-        return false;
+        return { ok: false, why: 'no-result' };
     }
-    // 「扫荡收获」只有一个「知道了」，点完必须回头验证它真的关了，
-    // 否则它盖住「领取奖励」，领奖会废掉（炼器窟 boss(0) 就是这么废的）。
+    // 走到这里 = 扫荡已生效。「扫荡收获」弹窗只有一个「知道了」，它盖住「领取奖励」，
+    // 点完必须回头验证它真的关了；关不掉只是 UI 问题（领奖前会再补关），不倒推扫荡失败。
     if (!(await drain.closeSweepPopup(page, { log: console.log }))) {
-        console.log('「扫荡收获」弹窗关不掉');
+        console.log('「扫荡收获」弹窗关不掉 → 扫荡本身已成功（怪已全清），领奖前会再关一次，不走刷怪');
         await page.screenshot({ path: 'kidd-sweep-popup-stuck.png' }).catch(() => {});
-        return false;
+        return { ok: true, popupStuck: true };
     }
     console.log('已关闭「扫荡收获」，可以领奖了');
     await sleep(1500);
     console.log('扫荡成功（剩余', await remainMin(page), '分钟），跳过手动清怪');
-    return true;
+    return { ok: true, popupStuck: false };
 }
 
 async function run() {
@@ -1005,8 +1007,14 @@ async function run() {
         const armResults = [];
 
         // 扫荡优先：进本后页头（「回到起点」左侧）有「扫荡」就一键完成
-        const swept = NO_CLAIM ? false : await trySweep(page);
+        const sw = NO_CLAIM ? { ok: false, why: 'no-claim' } : await trySweep(page);
+        const swept = sw.ok;
+        if (!swept && !NO_CLAIM) console.log(`扫荡未成功（${sw.why || 'unknown'}）→ 走手动清怪`);
         if (swept) {
+            if (sw.popupStuck) {
+                const closed2 = await drain.closeSweepPopup(page, { log: console.log });
+                console.log(closed2 ? '补关「扫荡收获」成功，可以直接领奖' : '补关仍失败，领奖可能被弹窗挡住');
+            }
             armResults.push('扫荡');
         } else {
         // 回到枢纽广场：不在枢纽就先一路往北（沿途把走廊 3 间的基德仆从清掉）

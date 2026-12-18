@@ -49,6 +49,20 @@ function moveFailStep(prev, ok) {
     return ok ? 0 : (prev || 0) + 1;
 }
 
+// 奔月入口页的队伍状态（12-18 cw2 进本失败复盘）：
+//   'mismatch'   「队伍目标是【…】/队伍目标不一致，无法进入」= 还在目标不对的队伍里
+//   'need-create' 「请先创建或加入队伍」= 已离开队伍，该建自己的队
+//   'normal'      其它
+// 12-18 cw2：查看队伍 → 点「退出」后入口页仍是 mismatch（退队没生效），旧代码直接点进入副本白等 40s；
+// 同一条脚本 32 秒后打海盗王，同样步骤退队后显示 need-create → 建队即进。所以必须按页面状态确认。
+const TEAM_LEAVE_TRIES = 3;
+function teamState(text) {
+    const t = text || '';
+    if (/队伍目标是【|队伍目标副本不一致|队伍目标不一致/.test(t)) return 'mismatch';
+    if (t.includes('请先创建或加入队伍')) return 'need-create';
+    return 'normal';
+}
+
 // 走图/失联之后要不要「回起点重扫一次」。
 //   why='restart' = DFS 内部已判移动层失联（此时不看收尾原因，直接重扫）；
 //   why='finish'  = 走图自然收尾，只有「条件没清完 + 收尾原因允许」才重扫。
@@ -63,6 +77,6 @@ function needRescan({ why, reason, allCondZero, rescanned, minutesLeft }) {
 }
 
 module.exports = {
-    STOP_MIN_LEFT, FROZEN_HITS, FROZEN_STOP, MOVE_FAIL_RESTART, RESCAN_REASONS,
-    deadlineFrom, claimBlock, nextStreak, moveFailStep, needRescan,
+    STOP_MIN_LEFT, FROZEN_HITS, FROZEN_STOP, MOVE_FAIL_RESTART, RESCAN_REASONS, TEAM_LEAVE_TRIES,
+    deadlineFrom, claimBlock, nextStreak, moveFailStep, needRescan, teamState,
 };

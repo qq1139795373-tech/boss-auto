@@ -523,6 +523,36 @@ async function maybeRescan(page) {
     return true;
 }
 
+// 扫荡（12-17 公告：奔月副本新增扫荡）：进本后页头有「扫荡」→ 一键清完 → 直接去领奖；
+//   没有入口 / 点击失败 / 没出结果 → 返回 false，调用方照旧走 DFS 全图手动清怪。
+//   判据同炼器窟/基德：页面出现「扫荡收获/扫荡成功」= 扫荡已生效，弹窗关不掉也不能当失败。
+async function trySweep(page) {
+    let t = await txt(page);
+    for (let i = 0; i < 5 && !t.includes('扫荡'); i++) {
+        await sleep(2000);
+        t = await txt(page);
+    }
+    if (!t.includes('扫荡')) { log('未见扫荡入口 → 走 DFS 手动清怪'); return false; }
+    log('发现扫荡入口，点击扫荡...');
+    let ok = await clickLeaf(page, '扫荡', true);
+    if (!ok) ok = await jsClick(page, '扫荡', true);
+    if (!ok) { log('扫荡入口点击失败 → 走 DFS 手动清怪'); return false; }
+    let tt = '';
+    for (let w = 0; w < 8; w++) {
+        await sleep(1000);
+        tt = await txt(page);
+        if (tt.includes('扫荡收获') || tt.includes('扫荡成功')) break;
+    }
+    if (!tt.includes('扫荡收获') && !tt.includes('扫荡成功')) {
+        log('扫荡没出结果（' + tt.replace(/\s+/g, ' ').slice(0, 120) + '）→ 走 DFS 手动清怪');
+        return false;
+    }
+    const closed = await drain.closeSweepPopup(page, { log });
+    if (!closed) log('::warning::「扫荡收获」弹窗关不掉 → 扫荡本身已成功，领奖前再补关');
+    log('扫荡成功，跳过 DFS 走图');
+    return true;
+}
+
 // 进本：长安 → 广场 → 嫦娥仙子 → 奔月秘境 → 建队（如需）→ 进入副本
 async function enterDungeon(page) {    let t = await txt(page);
     if (t.includes('副本条件') && t.includes('回到起点')) {
@@ -550,8 +580,11 @@ async function enterDungeon(page) {    let t = await txt(page);
     t = await txt(page);
     if (t.includes('今日已完成')) { log('今日已完成（次数已用）'); st.reason = 'already-done'; return false; }
     // 队伍目标不一致：普通队伍打不了副本 → 查看队伍 → 退出(队员)/解散(队长) → 回入口 → 创建队伍
-    if (/队伍目标是【|队伍目标副本不一致/.test(t) && !t.includes('副本·奔月秘境')) {
-        log('队伍目标不一致 → 查看队伍');
+    // ★ 2026-12-18 cw2 实证：点完「退出」后入口页仍显示「队伍目标不一致 / 队长选择进入副本」→ 退队没生效，
+    //   旧代码照样直接点「进入副本」白等 40s 判 enter-fail。现在每轮退队后按页面状态确认（guard.teamState）：
+    //   仍是 mismatch 就重走入口再退（最多 guard.TEAM_LEAVE_TRIES 次），仍不行立刻报 team-stuck 不再盲等。
+    for (let tryNo = 1; tryNo <= guard.TEAM_LEAVE_TRIES && guard.teamState(t) === 'mismatch'; tryNo++) {
+        log(`队伍目标不一致 → 查看队伍（第${tryNo}/${guard.TEAM_LEAVE_TRIES}次）`);
         if (!(await clickHard(page, '查看队伍', true))) { st.reason = 'no-teamview'; return false; }
         let tt = await txt(page);
         log('队伍面板: ' + tt.replace(/\s+/g, ' ').slice(0, 160));
@@ -583,8 +616,9 @@ async function enterDungeon(page) {    let t = await txt(page);
         await page.mouse.click(19, 20).catch(() => {});
         await sleep(2200);
         t = await txt(page);
-        if (!t.includes('奔月秘境')) {
-            log('重新走到奔月入口');
+        // 退队后还在 mismatch（退队没生效）或不在奔月入口 → 重走 嫦娥仙子 → 奔月秘境 刷新入口状态
+        if (guard.teamState(t) === 'mismatch' || !t.includes('奔月秘境')) {
+            log(`退队后${guard.teamState(t) === 'mismatch' ? '仍显示队伍目标不一致' : '不在奔月入口'} → 重走奔月入口`);
             if (!t.includes('嫦娥仙子')) {
                 if (await clickHard(page, '城内地图', false)) await sleep(2600);
                 if (await clickHard(page, '广场', true)) await sleep(3200);
@@ -595,7 +629,12 @@ async function enterDungeon(page) {    let t = await txt(page);
         }
         log('退队后入口页: ' + t.replace(/\s+/g, ' ').slice(0, 200));
     }
-    if (t.includes('请先创建或加入队伍')) {
+    if (guard.teamState(t) === 'mismatch') {
+        log(`::error::退队 ${guard.TEAM_LEAVE_TRIES} 次后仍是队伍目标不一致，放弃本趟`);
+        st.reason = 'team-stuck';
+        return false;
+    }
+    if (guard.teamState(t) === 'need-create') {
         log('创建队伍');
         await clickHard(page, '创建队伍', false); await sleep(2600);
         const inputs = await page.$$('input');
@@ -842,7 +881,7 @@ async function runAccount(account) {
     ACC = account;
     T0 = Date.now();
     st = {
-        rooms: 0, kills: 0, healFail: 0, reason: '', visited: new Set(), claimed: null, boxBefore: null, boxAfter: null,
+        rooms: 0, kills: 0, healFail: 0, reason: '', visited: new Set(), claimed: null, boxBefore: null, boxAfter: null, swept: false,
         noResp: 0, deadline: null, tlLast: null, tlSince: 0, tlWarned: false,
         moveFail: 0, needRestart: false, rescanned: false,
     };
@@ -902,7 +941,14 @@ async function runAccount(account) {
         if (!(await enterDungeon(page))) return st;
         await sleep(1200);
 
-        await dfs(page, 0, 0, 0);
+        // 扫荡优先（12-17 公告：奔月新增扫荡）：有入口扫完直接去领奖；没有就照旧 DFS 全图
+        st.swept = await trySweep(page);
+        if (!st.swept) {
+            await dfs(page, 0, 0, 0);
+        } else {
+            // 弹窗若还残留，领奖前再补关一次，别让它盖住「领取奖励」
+            if (!(await drain.closeSweepPopup(page, { log }))) log('::warning::领奖前补关「扫荡收获」仍失败');
+        }
         // ★ 2026-12-13 cw1：走图收尾不等于该领奖——移动层失联或条件没清完时先回起点重扫一次
         //   （只重扫一次；死亡/到点/时间不够不重扫，见 guard.needRescan）
         await maybeRescan(page);
@@ -931,10 +977,10 @@ async function main() {
     const out = [];
     for (const a of ACCOUNTS) {
         const r = await runAccount(a);
-        out.push({ acc: a, rooms: r.rooms, kills: r.kills, reason: r.reason || '-', claim: r.claimed ? (r.claimed.ok ? 'ok' : r.claimed.reason) : 'no', box: `${r.boxBefore === null ? '?' : r.boxBefore}->${r.boxAfter === null || r.boxAfter === undefined ? '?' : r.boxAfter}`, conds: r.condsEnd || '-' });
+        out.push({ acc: a, rooms: r.rooms, kills: r.kills, swept: r.swept, reason: r.reason || '-', claim: r.claimed ? (r.claimed.ok ? 'ok' : r.claimed.reason) : 'no', box: `${r.boxBefore === null ? '?' : r.boxBefore}->${r.boxAfter === null || r.boxAfter === undefined ? '?' : r.boxAfter}`, conds: r.condsEnd || '-' });
         await sleep(3000);
     }
     console.log('\n===== 汇总 =====');
-    for (const o of out) console.log(`${o.acc}\t房间${o.rooms}\t击杀${o.kills}\t流程:${o.reason}\t条件:${o.conds}\t领奖:${o.claim}\t奔月箱:${o.box}`);
+    for (const o of out) console.log(`${o.acc}\t方式:${o.swept ? '扫荡' : '手动'}\t房间${o.rooms}\t击杀${o.kills}\t流程:${o.reason}\t条件:${o.conds}\t领奖:${o.claim}\t奔月箱:${o.box}`);
 }
 main();
