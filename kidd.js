@@ -930,6 +930,13 @@ async function run() {
         let onEntryPage = false;
         for (let i = 0; i < 8; i++) {
             pageText = await getPageText(page);
+            if (bag.bagStillOpen(pageText)) {
+                // ★ 12-20 大号实证：包裹浮层没关掉盖在页面上时，下面每轮点「城内地图/北城门」都点不到，
+                //   8 轮空转后整趟基德作废。认出浮层先关掉再继续导航。
+                console.log('页面被包裹浮层盖住 → 先关包裹再导航');
+                await bag.closeBag(page);
+                continue;
+            }
             if (pageText.includes('进入副本') && pageText.includes(ENTRY_LINK)) {
                 onEntryPage = true;
                 break;
