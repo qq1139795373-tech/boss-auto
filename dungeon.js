@@ -683,6 +683,12 @@ async function run() {
         let onEntryPage = false;
         for (let i = 0; i < 8; i++) {
             pageText = await getPageText(page);
+            if (bag.bagStillOpen(pageText)) {
+                // 与基德同一套兜底（12-20）：包裹浮层盖住页面时先关掉，避免 8 轮点不到入口空转
+                console.log('页面被包裹浮层盖住 → 先关包裹再导航');
+                await bag.closeBag(page);
+                continue;
+            }
             if (pageText.includes('进入副本') && pageText.includes('炼器窟')) {
                 onEntryPage = true;
                 break;

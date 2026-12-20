@@ -25,7 +25,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 页签组特征：用来判断「包裹还开着」。网格视图没有「使用」按钮（只有数字角标），
 // 所以不能用 includes('使用')，只能用「包裹 + 装备…药水 / 材料…宝石」这一组。
-const bagStillOpen = (s) => /包裹[\s\S]{0,40}(装备[\s\S]{0,10}药水|材料[\s\S]{0,10}宝石)/.test((s || '').replace(/\s+/g, ''));
+// ★ 2026-12-20：加载中的「包裹 加载中... 负重：0/0」同样算开着（与 dungeon-recover.bagLoading 同判据）。
+//   旧判据只认页签组 → 加载中被判成「没打开」，closeBag 直接当已关返回，浮层留到后续步骤盖住页面。
+const bagStillOpen = (s) => /包裹[\s\S]{0,60}(装备[\s\S]{0,10}药水|材料[\s\S]{0,10}宝石|加载中|负重[:：]\d)/.test((s || '').replace(/\s+/g, ''));
 
 function createBagReader({ getPageText, log = console.log } = {}) {
     if (typeof getPageText !== 'function') throw new Error('createBagReader 需要注入 getPageText(page)');
@@ -71,16 +73,28 @@ function createBagReader({ getPageText, log = console.log } = {}) {
 
     // 关包裹：页签组判据 → Escape → 左上返回箭头 → 仍开着就打 warning。
     // 绝不在包裹本来就关着的时候乱点左上角（那会点掉别的面板）。
+    // ★ 2026-12-20（12-20 00:00 大号基德未完成）：页面文本读空（''）时旧代码判 !bagStillOpen('') 直接当
+    //   「已关」返回，其实包裹还盖在页面上 → 后面导航 8 轮点不到入口白跑整趟。
+    //   读空 ≠ 已关：先重读确认；仍读不到就照常走关闭流程，最后仍无法确认则告警并返回 false。
     async function closeBag(page) {
-        let still = await txt(page);
-        if (!bagStillOpen(still)) return true;
+        let still = '';
+        for (let i = 0; i < 3; i++) {
+            still = await txt(page);
+            if (still) break;
+            await sleep(800);
+        }
+        if (still && !bagStillOpen(still)) return true;
         await page.keyboard.press('Escape').catch(() => { });
         await sleep(900);
         still = await txt(page);
-        if (!bagStillOpen(still)) return true;
+        if (still && !bagStillOpen(still)) return true;
         await Promise.race([page.mouse.click(14, 26), evTo(8000)]).catch(() => { });
         await sleep(1000);
         still = await txt(page);
+        if (!still) {
+            log('::warning::包裹状态读不到（页面文本为空），可能没关掉，后续流程注意遮挡');
+            return false;
+        }
         if (bagStillOpen(still)) log('::warning::包裹没关掉，后续流程可能受影响');
         return !bagStillOpen(still);
     }
@@ -107,10 +121,12 @@ function createBagReader({ getPageText, log = console.log } = {}) {
             if (!bag) { await page.mouse.wheel(0, 420).catch(() => { }); await sleep(1200); bag = await rectOf(page, '包裹'); }
             if (!bag) return { items: out, opened, tabs: tabOf };
             await Promise.race([page.mouse.click(bag.x, bag.y), evTo(8000)]).catch(() => { });
+            // ★ 点了包裹按钮就按「已打开」记账：后面页面文本读空/还在加载时也要走 finally 关包裹，
+            //   不能像 12-20 大号基德那样 opened 还是 false → 浮层留在页面上把导航全挡死。
+            opened = true;
             await sleep(2500);
             t = await txt(page);
             if (!t.includes('包裹')) return { items: out, opened, tabs: tabOf };
-            opened = true;
 
             // ① 先切「网格」视图：一屏 12~16 格，比列表少滚一半以上
             const gridBtn = await rectOf(page, '网格');
