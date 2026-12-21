@@ -22,15 +22,19 @@
 //   · 数量读不到 → 按 0 处理买满 10 个（用户 22:45：「就算没读到请假设就没有药水了」），
 //     同时打 ::warning:: 说明是读数失败，别把 bug 当常态。
 const drain = require('./dungeon-recover.js');
+// 包裹开关判据与关包兜底统一用 bag-read（12-21 cw6 钓鱼 0 竿：这里自带的旧 bagOpen 不认「加载中/读空」，
+// 点开包裹被判「没打开」→ 不关包 → 浮层盖住后面所有 ensureDock）
+const { createBagReader, bagStillOpen } = require('./bag-read.js');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const STAMINA_TARGET = 10;
 const STAMINA_ITEM = '小体力宝';
 const SHOP_CITY = '威尼斯';
 
-function createStaminaSupply({ log = console.log } = {}) {
-    const txt = async (page) => drain.visibleText(page);
-    const flat = (s) => (s || '').replace(/\s+/g, '');
+function createStaminaSupply({ log = console.log, getPageText = null } = {}) {
+    // getPageText 可注入：单测用（生产不传，走 drain.visibleText）
+    const txt = async (page) => (getPageText ? getPageText(page) : drain.visibleText(page));
+    const bagReader = createBagReader({ getPageText: (p) => txt(p), log: (m) => log(m) });
     // 测试/临时调整用：STAMINA_TARGET_OVERRIDE=98 可把目标改成 98（验证购买路径，不花大钱）
     const target = Number(process.env.STAMINA_TARGET_OVERRIDE) > 0
         ? Number(process.env.STAMINA_TARGET_OVERRIDE) : STAMINA_TARGET;
@@ -57,12 +61,12 @@ function createStaminaSupply({ log = console.log } = {}) {
         return true;
     }
 
-    // 背包还开着？（网格/列表都认：页签组 包裹 + 装备…药水 / 材料…宝石）
-    const bagOpen = (s) => /包裹[\s\S]{0,40}(装备[\s\S]{0,10}药水|材料[\s\S]{0,10}宝石)/.test(flat(s));
+    // 背包还开着？判据统一用 bag-read.bagStillOpen（页签组 + 加载中/负重都认）
+    const bagOpen = (s) => bagStillOpen(s);
 
     // 读「体力宝 + 小体力宝」总数。返回 { total, rows } 或 null（没打开包裹/读不到数量）
     async function readStock(page) {
-        let opened = false;
+        let clicked = false;
         try {
             // 底部导航常在视口外：先滚到中部（bag-read 同款坑）
             await page.mouse.wheel(0, 800).catch(() => { });
@@ -78,11 +82,26 @@ function createStaminaSupply({ log = console.log } = {}) {
                 return null;
             }).catch(() => null);
             if (!bagPos) { log('  [补给] 底部找不到「包裹」，读不到药量'); return null; }
+            clicked = true;
             await page.mouse.click(bagPos.x, bagPos.y).catch(() => { });
-            await sleep(2600);
-            let t = await txt(page);
-            if (!bagOpen(t)) { log('  [补给] 包裹没打开'); return null; }
-            opened = true;
+            // ★ 2026-12-21 cw6 钓鱼 0 竿：点开包裹后 2.6s 仍停在「包裹 加载中... 负重：0/0」（或页面读空），
+            //   旧 bagOpen 只认页签组 → 判「包裹没打开」直接 return，opened 仍 false → finally 不关包 →
+            //   包裹浮层一直盖着页面，后面 ensureDock / 买饵 / 钓鱼面板全超时 → 0 竿。
+            //   现在：轮询等渲染（判据认加载中），且只要点过包裹，finally 一律用 bag-read.closeBag 关掉。
+            //   注意「加载中」只是浮层已出现，不等于页签渲染完——要等到页签组出现再点「药水」，
+            //   否则 2.6s 就往下走会点不到药水页、读空。
+            const hasTabs = (s) => /包裹[\s\S]{0,60}(装备[\s\S]{0,10}药水|材料[\s\S]{0,10}宝石)/.test((s || '').replace(/\s+/g, ''));
+            let t = '';
+            let opened = false;
+            let ready = false;
+            for (let i = 0; i < 6; i++) {
+                await sleep(i === 0 ? 2600 : 1500);
+                t = await txt(page);
+                if (bagOpen(t)) opened = true;         // 含「加载中... 负重」
+                if (hasTabs(t)) { ready = true; break; }
+            }
+            if (!opened) { log('  [补给] 包裹没打开'); return null; }
+            if (!ready) log('  [补给] 包裹已打开但页签迟迟没渲染，尝试直接读');
 
             // 药水页
             await tapLeaf(page, '药水', { exact: true });
@@ -127,16 +146,10 @@ function createStaminaSupply({ log = console.log } = {}) {
             log(`  [补给] 读数异常（${e.message}）`);
             return null;
         } finally {
-            if (opened) {
-                await page.keyboard.press('Escape').catch(() => { });
-                await sleep(1200);
-                let t2 = await txt(page);
-                if (bagOpen(t2)) {
-                    await page.mouse.click(14, 26).catch(() => { });
-                    await sleep(1000);
-                    t2 = await txt(page);
-                    if (bagOpen(t2)) log('  [补给] ::warning::包裹没关掉');
-                }
+            // 只要点过包裹就必须关：closeBag 内部处理「读空 → 重读 → Escape → 左上返回 → 仍关不掉告警」，
+            // 主界面本来就没打开时它读完文本直接判已关，不会乱点左上角。
+            if (clicked) {
+                await bagReader.closeBag(page).catch((e) => log(`  [补给] 关包裹异常（${e.message}）`));
             }
         }
     }
