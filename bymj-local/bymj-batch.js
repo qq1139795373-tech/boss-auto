@@ -153,34 +153,66 @@ function roomName(ls) {
     return c.length ? c[0].t : '?';
 }
 
+// ★ 2026-12-22 00:00 两处实证（cw2 / cw8 奔月双双没跑成）：
+//   ① cw2：点登录后页面正在跳转，page.$$('input') 抛「Execution context was destroyed」
+//      → 旧代码没 catch，异常直接冒到 runAccount 整趟判 exception；其实等页面稳定再登就行。
+//   ② cw8：登录成功、点「进入游戏」(1207,172) 后按钮消失、连续 7 轮 60s 始终没到主界面
+//      → 旧代码只走一次 enterMain 就判登录失败；5 分钟后镇妖塔同账号重登，点同一个坐标 5s 就进去了。
+//      → 改成 enterMain 失败后重开页面再试（会话在 localStorage，reload 不会丢），最多 3 次。
 async function login(page, account) {
-    for (let a = 1; a <= 10; a++) {
-        const ins = await page.$$('input');
-        if (ins.length < 2) {
-            const t = await txt(page);
-            // ★ 2026-11-25 实证（CI 补跑冷号）：这里原来把「进入游戏」也当登录成功，
-            //   人明明停在**选角页**就 return true，没点进主界面。后果是紧接着的背包基线
-            //   （bag-read 要求页面有「当前城市」）连挂 5 次、每次都 0.7s 秒回，
-            //   基线丢了 → 领奖对账没有比较值 → 这游戏又不弹「领奖明细」→ 必然「到账未证实」。
-            //   所以「进入游戏」只能算**已登录**，必须再走 daily.enterMain 点进主界面。
-            if (t.includes('你看到') || t.includes('当前城市')) return true;
-            if (t.includes('进入游戏')) {
-                log('已登录但停在选角页 → 点「进入游戏」进主界面');
-                return await daily.enterMain(page, { rounds: 6, pauseMs: 3500, log: (m) => log(m) });
-            }
-            await gotoGame(page); await sleep(3000); continue;
-        }
-        await ins[0].fill(account); await ins[1].fill(PASSWORD);
-        await clickLogin(page);
+    const MAX_MAIN = 3;
+    let mainTry = 0;
+    const tryEnterMain = async (rounds, pauseMs) => {
+        if (mainTry >= MAX_MAIN) return false;
+        mainTry++;
+        const ok = await daily.enterMain(page, { rounds, pauseMs, log: (m) => log(m) }).catch(() => false);
+        if (ok) return true;
+        const pt = (await txt(page).catch(() => '')).replace(/\s+/g, ' ').slice(0, 160);
+        log(`点「进入游戏」后 ${rounds} 轮仍未进主界面（第 ${mainTry}/${MAX_MAIN} 次），当前页面: ${pt || '(空)'}`);
+        return false;
+    };
+    const reopen = async () => {
+        log('重开页面再试（会话在 localStorage，reload 后应停在选角页/主界面）');
+        await gotoGame(page).catch(() => {});
         await sleep(3000);
-        let t = await txt(page);
-        if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {
-            log('登录成功');
-            // 进游戏统一走 daily.enterMain：原来 8 轮 clickText 后无条件 return true，
-            // 没进游戏也算登录成功，奔月整趟对着空页面点房间。
-            return await daily.enterMain(page, { rounds: 8, pauseMs: 4000, log: (m) => log(m) });
+    };
+    for (let a = 1; a <= 10; a++) {
+        try {
+            const ins = await page.$$('input');
+            if (ins.length < 2) {
+                const t = await txt(page);
+                // ★ 2026-11-25 实证（CI 补跑冷号）：这里原来把「进入游戏」也当登录成功，
+                //   人明明停在**选角页**就 return true，没点进主界面。后果是紧接着的背包基线
+                //   （bag-read 要求页面有「当前城市」）连挂 5 次、每次都 0.7s 秒回，
+                //   基线丢了 → 领奖对账没有比较值 → 这游戏又不弹「领奖明细」→ 必然「到账未证实」。
+                //   所以「进入游戏」只能算**已登录**，必须再走 daily.enterMain 点进主界面。
+                if (t.includes('你看到') || t.includes('当前城市')) return true;
+                if (t.includes('进入游戏')) {
+                    log('已登录但停在选角页 → 点「进入游戏」进主界面');
+                    if (await tryEnterMain(6, 3500)) return true;
+                    if (mainTry >= MAX_MAIN) return false;
+                    await reopen(); continue;
+                }
+                await gotoGame(page); await sleep(3000); continue;
+            }
+            await ins[0].fill(account); await ins[1].fill(PASSWORD);
+            await clickLogin(page);
+            await sleep(3000);
+            const t = await txt(page);
+            if (t.includes('进入游戏') || t.includes('你看到') || t.includes('当前城市')) {
+                log('登录成功');
+                // 进游戏统一走 daily.enterMain：原来 8 轮 clickText 后无条件 return true，
+                // 没进游戏也算登录成功，奔月整趟对着空页面点房间。
+                if (await tryEnterMain(8, 4000)) return true;
+                if (mainTry >= MAX_MAIN) return false;
+                await reopen(); continue;
+            }
+            log(`登录重试 ${a}`);
+        } catch (e) {
+            // 页面正在跳转/元素被替换时 fill/click/page.$$ 都可能抛错：等稳定后重来，不整趟判死
+            log(`登录第 ${a} 次异常（${String((e && e.message) || e).split('\n')[0]}）→ 等页面稳定后重试`);
+            await sleep(3000);
         }
-        log(`登录重试 ${a}`);
     }
     return false;
 }
